@@ -210,7 +210,8 @@ measured; it is not known to fail.
   yet, each with its `MANIFEST.tsv` row and the expected verdict from both reference readers; the
   `go-reader` and `rust-reader` jobs of CI then run the Go and the Rust reader on the new rows too.
   Valid files are wanted as well. A new vector goes through an issue first.
-  - **Today:** 157 rows since 2026-11-27, when 18 codec-8 files were added (4 accepted, 14 refused:
+  - **Today:** 159 rows since 2026-11-27, when 18 codec-8 files were added (4 accepted, 14 refused), then 2 for
+    pre-bit files (`valid/wnr4-nv-pb1.wex4` and `invalid/wnr4-expert-pre-bit-canonical-zero.wex4`:
     [wex4/vectors/README.md](../wex4/vectors/README.md)); 139 since 2026-11-22, when 3 files with a damaged blob that no record uses
     were added ([issue 57](https://github.com/KairaCode/Wex-WRN2/issues/57)); 136 since 2026-11-15. The 24 files added that day cover the two lists of what
     the 112 rows did not exercise (finding 17 of the
@@ -636,9 +637,9 @@ measured; it is not known to fail.
       bench of [research/wnr4-20261121](../research/wnr4-20261121/README.md)), which need a GPU runner;
     - fuzzing of the WNR4 record parser beyond the existing mutation fuzz of `wnr4/tests` (random flips of
       1 to 3 bits): no harness of [wex4/fuzz](../wex4/fuzz/README.md) reads WNR4 records;
-    - an accepted conformance vector for kind NV and one for `pb = 5`: the 18 codec-8 vectors hold an
-      accepted file for kinds GG, I4 and MX with `pb = 1` only; NV (reject vectors only) and `pb = 5` are
-      checked by tests that build their files at run time (`wex4/test_wnr4mx.py`);
+    - an accepted conformance vector for `pb = 5`: the 20 codec-8 vectors hold an accepted file for kinds
+      GG, I4, MX and NV (`valid/wnr4-nv-pb1.wex4`, since 2026-11-27) with `pb = 1` only; `pb = 5` is checked
+      by tests that build their files at run time (`wex4/test_wnr4mx.py`);
     - int4 exports that kind 3 (I4, WNR4-SPEC section 6) codes badly: its scale model is the lattice of an
       FP8 block-scaled source, and the scales of an int4 export of an NVFP4 checkpoint (Inkling-2-Mini)
       escape, 0.881 of raw against 0.841 for zstd -19; a palette or NVFP4-lattice scale mode would fix it

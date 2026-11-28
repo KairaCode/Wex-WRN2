@@ -183,7 +183,7 @@ The V4.1 switch report's own reading of its numbers: on this machine the second 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/charts/tests-dark.png">
-  <img alt="Bar charts: 157 conformance vectors (20 accepted, 137 refused, by error class) and 24 CI jobs per pull request (Linux x86-64 11, Linux arm64 6, macOS arm64 5, Windows 2)." src="assets/charts/tests-light.png" width="800">
+  <img alt="Bar charts: 159 conformance vectors (21 accepted, 138 refused, by error class) and 24 CI jobs per pull request (Linux x86-64 11, Linux arm64 6, macOS arm64 5, Windows 2)." src="assets/charts/tests-light.png" width="800">
 </picture>
 
 Each chart names its source in its footnote. The speed chart was measured on one desktop (RTX 5090 32 GB, Ryzen 9 7950X3D, 32 GB DDR5-6200, Windows 11; drive U: NVMe PCIe 4.0, C: NVMe PCIe 5.0) and gives, per model, the RAM budget of the engine (16 GB for V4.1, 13 GB for Qwen3.8) and, per bar, the drive or drives the experts were read from ([docs/BENCHMARKS.md](docs/BENCHMARKS.md), "Machine"); the size and codec charts do not depend on the machine. `python scripts/make_charts.py` draws them again (matplotlib), in a light and a dark version. The "original" bars are the expert bytes of the published safetensors: `python -I scripts/expert_bytes.py REPO PROFILE` sums them from the shard headers on Hugging Face (two range requests per shard, no tensor data).
