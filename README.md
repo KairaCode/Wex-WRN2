@@ -178,7 +178,7 @@ The V4.1 switch report's own reading of its numbers: on this machine the second 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/charts/disk-latency-dark.png">
-  <img alt="Five-panel chart: NVMe expert read latency (p50 and p99) and aggregate throughput from research/wex-rd-20261112/m1-probe.log (unbuffered overlapped random 4 KiB-aligned reads on V4.1 WEX4 containers, 2 GB per cell). Top row: p50 and p99 latency vs queue depth QD 1 to 16 for 2 MiB (Qwen3.8 expert size: QD1 p50/p99 0.47/1.27 ms on C: Gen5, 0.55/0.78 ms on U: Gen4), 4 MiB (V4.1 sub-read x4: 0.69/1.03 ms on C:, 0.82/0.94 ms on U:), and 16 MiB (V4.1 expert size: 1.98/3.00 ms on C:, 2.89/3.12 ms on U:; at QD16 p99 reaches 80.4 ms on U:). Bottom row: aggregate throughput peaking at 15.35-15.45 GB/s on dual-NVMe C:+U: (vs 10.34 GB/s C:, 6.55 GB/s U:) and QD1 p50/p99 breakdown." src="assets/charts/disk-latency-light.png" width="800">
+  <img alt="Five-panel chart: NVMe expert read latency (p50 and p99) and effective weight throughput on real DeepSeek V4.1 REAP-192 files. Same-drive U: (Gen4) A/B from research/disk-latency-safetensors-20261129/results.json (160 experts): QD1 p50/p99 drops from 3.88/4.32 ms (safetensors, 6 reads, 4.81 GB/s) and 3.53/3.97 ms (2 coalesced reads, 5.27 GB/s) to 3.25/4.38 ms (WEX4 RAW 1 read, 5.48 GB/s) and 2.78/3.97 ms (WEX4 WNR4 1 read, 6.37 GB/s effective; 7.71 GB/s effective at QD2-8 vs 6.56 GB/s raw ceiling). Multi-drive probe from research/wex-rd-20261112/m1-probe.log: C: Gen5 16 MiB QD1 1.98/3.00 ms, 2 MiB QD1 0.47/1.27 ms; C:+U: dual-NVMe mirror peaks at 15.35-15.45 GB/s." src="assets/charts/disk-latency-light.png" width="800">
 </picture>
 
 <picture>

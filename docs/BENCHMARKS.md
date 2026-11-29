@@ -184,9 +184,11 @@ Probe of 2026-11-12, `c/tools/wexio_probe.py` (in the engine since 2026-11-12): 
 
 Both drives together reach 13.8 GB/s at QD1 with 16 MiB requests and 15.3-15.5 GB/s at QD2 and deeper; C: alone goes from 8.25 to 10.3 GB/s at QD4, U: alone from 5.7 to about 6.5. At 16 MiB and QD1 the latency is 2.0 ms on C: and 2.9 ms on U:. The 38/62 split matches the speed ratio of the two drives.
 
+**Same-drive `safetensors` vs `WEX4` A/B on `U:` (2026-11-29).** 160 random DeepSeek V4.1 REAP-192 experts (18,800,640 B decoded each), `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` on every arm (no OS page cache, no engine running; [research/disk-latency-safetensors-20261129](../research/disk-latency-safetensors-20261129/README.md)). At QD1, collapsing 6 unaligned tensor reads into 1 aligned WEX4 RAW read cuts `p50` latency from **3.88 ms** (4.81 GB/s) to **3.25 ms** (5.48 GB/s, −16.2%; best-case 2 coalesced safetensors reads: 3.53 ms / 5.27 GB/s), and `WEX4 WNR4` cuts it further to **2.78 ms** (**6.37 GB/s** effective, −28.4%). At QD2–QD8, uncompressed arms saturate `U:` at 6.56 GB/s while `WEX4 WNR4` delivers **7.70–7.71 GB/s** of decoded weights (+17.4%) with lower `p50` at every queue depth (`19.42` vs `22.86 ms` at QD8).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/charts/disk-latency-dark.png">
-  <img alt="NVMe expert read latency (p50/p99) and throughput across 2, 4 and 16 MiB and QD 1 to 16 from research/wex-rd-20261112/m1-probe.log" src="../assets/charts/disk-latency-light.png" width="800">
+  <img alt="NVMe expert read latency (p50/p99) and throughput: same-drive safetensors vs WEX4 A/B on U: (2026-11-29) and dual-NVMe mirror probe C:/U:/C:+U: (2026-11-12)" src="../assets/charts/disk-latency-light.png" width="800">
 </picture>
 
 Earlier figures (2026-11-11, old README, raw output not here): C: (PCIe 5) 2.0 ms and 8.1 GB/s, U: (PCIe 4) 2.9 ms and 5.5 GB/s at QD1 with 16 MiB; with 4 reads in flight each read took 6.8-8.1 ms, so the 13 ms demand reads seen in engine logs were queueing behind prefetch reads, not slow drives. The probe above agrees.

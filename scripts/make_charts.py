@@ -8,6 +8,7 @@ Needs matplotlib. The measured numbers are copied from the pages named in each c
 sections); the test counts are read from wex4/vectors/MANIFEST.tsv and the CI workflow files when the script runs.
 Change a number here only together with its source page."""
 import collections
+import json
 import os
 import re
 import sys
@@ -297,35 +298,76 @@ def load_disk_probe():
     return data
 
 
+def load_st_vs_wex():
+    """Parse research/disk-latency-safetensors-20261129/results.json (same-drive U: A/B, 2026-11-29)."""
+    path = os.path.join(ROOT, 'research', 'disk-latency-safetensors-20261129', 'results.json')
+    raw = json.load(open(path, encoding='utf-8'))['results']
+    return {(r['arm'], r['qd']): r for r in raw}
+
+
 def chart_disk_latency(t):
-    # research/wex-rd-20261112/m1-probe.log (docs/BENCHMARKS.md, "Drives"):
-    # unbuffered overlapped random 4 KiB-aligned reads on V4.1 WEX4 copies (2 GB/cell, no engine running).
+    # research/disk-latency-safetensors-20261129/results.json (same-drive U: safetensors vs WEX4, 2026-11-29)
+    # and research/wex-rd-20261112/m1-probe.log (C: Gen5, U: Gen4, C:+U: dual-NVMe mirror, 2026-11-12).
     data = load_disk_probe()
+    st = load_st_vs_wex()
     qds = [1, 2, 4, 8, 16]
     drives = [('C', 'C: Gen5', t['aqua'], 'o'), ('U', 'U: Gen4', t['blue'], 's'), ('C+U', 'C:+U: mirror', t['orange'], '^')]
-    h = 7.15
+    h = 7.35
     fig = cs.figure(t, h)
-    cs.header(fig, t, 'NVMe expert read latency and throughput (p50 / p99)',
-              'Unbuffered overlapped random 4 KiB-aligned reads on V4.1 WEX4 containers (2 GB/cell, no engine running).\n'
-              'C: NVMe PCIe 5.0 (Gen5) · U: NVMe PCIe 4.0 (Gen4) · C:+U: dual-NVMe mirror. Solid = p50, dashed = p99.', h)
+    cs.header(fig, t, 'NVMe expert read latency: safetensors vs WEX4 and dual-NVMe',
+              'Unbuffered random 4 KiB-aligned reads on real DeepSeek V4.1 REAP-192 files (no OS page cache, no engine).\n'
+              'Solid = p50, dashed = p99. Same-drive A/B on U: (Gen4) + multi-drive mirror probe (C: Gen5, U: Gen4, C:+U:).', h)
 
-    # Top row: 3 latency-vs-QD panels (2 MiB, 4 MiB, 16 MiB)
+    # Top-left: SAME DRIVE U: safetensors (6r / 2r) vs WEX4 RAW (1r) vs WEX4 WNR4 (1r) across QD 1..16
+    ax_ab = cs.axes(fig, t, [0.085, 0.53, 0.255, 0.28], 'U: safetensors vs WEX4 (V4.1)')
+    ax_ab.title.set_fontsize(9.0)
+    ax_ab.grid(axis='y', color=t['grid'], linewidth=0.75)
+    ax_ab.grid(axis='x', color=t['grid'], linewidth=0.45, linestyle=':')
+    ab_arms = [
+        ('safetensors_6r', 'safetensors (6 reads)', t['gray'], 'D', '-'),
+        ('safetensors_2r', 'safetensors (2 coalesced)', t['muted'], 'v', ':'),
+        ('wex4_raw_1r', 'WEX4 RAW (1 read)', t['blue'], 's', '-'),
+        ('wex4_wnr4_1r', 'WEX4 WNR4 (1 read)', t['aqua'], 'o', '-'),
+    ]
+    for arm, label, col, mk, ls in ab_arms:
+        p50s = [st[(arm, q)]['p50_ms'] for q in qds]
+        p99s = [st[(arm, q)]['p99_ms'] for q in qds]
+        ax_ab.plot(qds, p50s, marker=mk, linestyle=ls, linewidth=1.85, markersize=4.1, color=col, label=label, zorder=4)
+        if arm in ('safetensors_6r', 'wex4_wnr4_1r'):
+            ax_ab.fill_between(qds, p50s, p99s, color=col, alpha=0.08, zorder=2)
+            ax_ab.plot(qds, p99s, linestyle='--', linewidth=1.05, color=col, alpha=0.8, zorder=3)
+    ax_ab.set_xscale('log', base=2)
+    ax_ab.set_xticks(qds)
+    ax_ab.set_xticklabels([str(q) for q in qds])
+    ax_ab.set_xlim(0.82, 19.5)
+    ax_ab.set_ylim(0, 68.0)
+    ax_ab.set_yticks([0, 20, 40, 60])
+    ax_ab.set_yticklabels(['0', '20', '40', '60 ms'])
+    ax_ab.tick_params(axis='y', labelsize=7.7, labelcolor=t['muted'], pad=3)
+    ax_ab.tick_params(axis='x', labelsize=7.7)
+    ax_ab.set_xlabel('queue depth (QD)', fontsize=7.5, color=t['muted'], labelpad=3)
+    leg_ab = ax_ab.legend(loc='upper left', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
+                          fontsize=6.6, handlelength=1.5, borderpad=0.35)
+    for txt in leg_ab.get_texts():
+        txt.set_color(t['ink2'])
+
+    # Top-middle: 2 MiB (~Qwen3.8 expert) C: vs U: vs C:+U:
+    # Top-right: 16 MiB (~V4.1 expert) C: vs U: vs C:+U:
     specs = [
-        (2, '2 MiB (~Qwen3.8 expert)', [0.085, 0.525, 0.255, 0.285], 7.0, [0, 2, 4, 6]),
-        (4, '4 MiB (V4.1 sub-read ×4)', [0.395, 0.525, 0.255, 0.285], 16.0, [0, 4, 8, 12, 16]),
-        (16, '16 MiB (~V4.1 expert)', [0.705, 0.525, 0.255, 0.285], 88.0, [0, 20, 40, 60, 80]),
+        (2, '2 MiB (~Q3.8): C: / U: / C:+U:', [0.395, 0.53, 0.25, 0.28], 7.0, [0, 2, 4, 6]),
+        (16, '16 MiB (~V4.1): C: / U: / C:+U:', [0.705, 0.53, 0.25, 0.28], 88.0, [0, 20, 40, 60, 80]),
     ]
     for idx, (mib, title, rect, ymax, yticks) in enumerate(specs):
         ax = cs.axes(fig, t, rect, title)
-        ax.title.set_fontsize(9.5)
+        ax.title.set_fontsize(9.0)
         ax.grid(axis='y', color=t['grid'], linewidth=0.75)
         ax.grid(axis='x', color=t['grid'], linewidth=0.45, linestyle=':')
         for drv, label, col, mk in drives:
             p50s = [data[(drv, mib, q)]['p50'] for q in qds]
             p99s = [data[(drv, mib, q)]['p99'] for q in qds]
             ax.fill_between(qds, p50s, p99s, color=col, alpha=0.09, zorder=2)
-            ax.plot(qds, p50s, marker=mk, linewidth=1.9, markersize=4.3, color=col, label=label, zorder=4)
-            ax.plot(qds, p99s, linestyle='--', linewidth=1.2, color=col, alpha=0.85, zorder=3)
+            ax.plot(qds, p50s, marker=mk, linewidth=1.85, markersize=4.1, color=col, label=label, zorder=4)
+            ax.plot(qds, p99s, linestyle='--', linewidth=1.15, color=col, alpha=0.85, zorder=3)
         ax.set_xscale('log', base=2)
         ax.set_xticks(qds)
         ax.set_xticklabels([str(q) for q in qds])
@@ -333,37 +375,40 @@ def chart_disk_latency(t):
         ax.set_ylim(0, ymax)
         ax.set_yticks(yticks)
         ax.set_yticklabels([f'{y} ms' if y == yticks[-1] else str(y) for y in yticks])
-        ax.tick_params(axis='y', labelsize=7.8, labelcolor=t['muted'], pad=3)
-        ax.tick_params(axis='x', labelsize=7.8)
-        ax.set_xlabel('queue depth (QD)', fontsize=7.6, color=t['muted'], labelpad=3)
+        ax.tick_params(axis='y', labelsize=7.7, labelcolor=t['muted'], pad=3)
+        ax.tick_params(axis='x', labelsize=7.7)
+        ax.set_xlabel('queue depth (QD)', fontsize=7.5, color=t['muted'], labelpad=3)
         if idx == 0:
             leg = ax.legend(loc='upper left', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
-                            fontsize=7.0, handlelength=1.5, borderpad=0.38)
+                            fontsize=6.8, handlelength=1.4, borderpad=0.35)
             for txt in leg.get_texts():
                 txt.set_color(t['ink2'])
         if mib == 16:
             ax.annotate('U: p99 80.4 ms\n(queueing stall)', xy=(16, data[('U', 16, 16)]['p99']),
-                        xytext=(3.2, 66.0), fontsize=7.1, fontweight='bold', color=t['blue'],
+                        xytext=(2.6, 65.0), fontsize=7.0, fontweight='bold', color=t['blue'],
                         arrowprops={'arrowstyle': '->', 'color': t['blue'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
 
-    # Bottom-left: aggregate read throughput vs QD
-    ax_bw = cs.axes(fig, t, [0.085, 0.135, 0.375, 0.265], 'Aggregate read throughput vs QD (GB/s)')
-    ax_bw.title.set_fontsize(9.5)
+    # Bottom-left: effective weight throughput vs QD (GB/s) — dual-NVMe + same-drive safetensors vs WEX4
+    ax_bw = cs.axes(fig, t, [0.085, 0.135, 0.375, 0.27], 'Effective weight throughput vs QD (GB/s)')
+    ax_bw.title.set_fontsize(9.2)
     ax_bw.grid(axis='y', color=t['grid'], linewidth=0.75)
     ax_bw.grid(axis='x', color=t['grid'], linewidth=0.45, linestyle=':')
-    bw_series = [
-        ('C+U', 16, 'C:+U: 16 MiB', t['orange'], 'o', '-'),
-        ('C+U', 4, 'C:+U: 4 MiB', t['orange'], 's', '--'),
-        ('C+U', 2, 'C:+U: 2 MiB', t['orange'], '^', ':'),
-        ('C', 16, 'C: Gen5 16 MiB', t['aqua'], 'o', '-'),
-        ('U', 16, 'U: Gen4 16 MiB', t['blue'], 's', '-'),
-    ]
-    for drv, mib, label, col, mk, ls in bw_series:
-        vals = [data[(drv, mib, q)]['gbs'] for q in qds]
-        ax_bw.plot(qds, vals, marker=mk, linestyle=ls, linewidth=1.8, markersize=4.2, color=col, label=label, zorder=4)
-    ax_bw.annotate('15.4 GB/s (QD2–16)', xy=(2, data[('C+U', 16, 2)]['gbs']), xytext=(2.8, 17.4),
-                   fontsize=7.2, fontweight='bold', color=t['orange'],
+    ax_bw.plot(qds, [data[('C+U', 16, q)]['gbs'] for q in qds], marker='^', linewidth=1.9, markersize=4.3,
+               color=t['orange'], label='C:+U: WEX4 16 MiB', zorder=4)
+    ax_bw.plot(qds, [data[('C', 16, q)]['gbs'] for q in qds], marker='o', linewidth=1.8, markersize=4.1,
+               color=t['blue'], linestyle='--', label='C: Gen5 WEX4 16 MiB', zorder=4)
+    ax_bw.plot(qds, [st[('wex4_wnr4_1r', q)]['eff_gbs'] for q in qds], marker='o', linewidth=1.9, markersize=4.3,
+               color=t['aqua'], label='U: WEX4 WNR4 (eff.)', zorder=4)
+    ax_bw.plot(qds, [st[('wex4_raw_1r', q)]['eff_gbs'] for q in qds], marker='s', linewidth=1.5, markersize=3.8,
+               color=t['blue'], label='U: WEX4 RAW (1 read)', zorder=3)
+    ax_bw.plot(qds, [st[('safetensors_6r', q)]['eff_gbs'] for q in qds], marker='D', linewidth=1.6, markersize=3.8,
+               color=t['gray'], label='U: safetensors (6 reads)', zorder=3)
+    ax_bw.annotate('15.4 GB/s (C:+U:)', xy=(2, data[('C+U', 16, 2)]['gbs']), xytext=(2.8, 17.5),
+                   fontsize=7.0, fontweight='bold', color=t['orange'],
                    arrowprops={'arrowstyle': '->', 'color': t['orange'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
+    ax_bw.annotate('7.71 GB/s (+17%\nover U: raw)', xy=(4, st[('wex4_wnr4_1r', 4)]['eff_gbs']), xytext=(5.5, 11.4),
+                   fontsize=6.8, fontweight='bold', color=t['aqua'],
+                   arrowprops={'arrowstyle': '->', 'color': t['aqua'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
     ax_bw.set_xscale('log', base=2)
     ax_bw.set_xticks(qds)
     ax_bw.set_xticklabels([str(q) for q in qds])
@@ -371,49 +416,49 @@ def chart_disk_latency(t):
     ax_bw.set_ylim(0, 19.5)
     ax_bw.set_yticks([0, 5, 10, 15])
     ax_bw.set_yticklabels(['0', '5', '10', '15 GB/s'])
-    ax_bw.tick_params(axis='y', labelsize=7.8, labelcolor=t['muted'], pad=3)
-    ax_bw.tick_params(axis='x', labelsize=7.8)
-    ax_bw.set_xlabel('queue depth (QD)', fontsize=7.6, color=t['muted'], labelpad=3)
+    ax_bw.tick_params(axis='y', labelsize=7.7, labelcolor=t['muted'], pad=3)
+    ax_bw.tick_params(axis='x', labelsize=7.7)
+    ax_bw.set_xlabel('queue depth (QD)', fontsize=7.5, color=t['muted'], labelpad=3)
     leg_bw = ax_bw.legend(loc='lower right', ncol=2, frameon=True, facecolor=t['surface'], edgecolor=t['border'],
-                          fontsize=6.7, handlelength=1.5, columnspacing=0.8, borderpad=0.35)
+                          fontsize=6.3, handlelength=1.4, columnspacing=0.7, borderpad=0.32)
     for txt in leg_bw.get_texts():
         txt.set_color(t['ink2'])
 
-    # Bottom-right: QD1 p50 & p99 latency breakdown (horizontal bars for p50 + whisker to p99)
-    ax_q1 = cs.axes(fig, t, [0.585, 0.135, 0.375, 0.265], 'QD1 latency: p50 (bar) & p99 (dot)')
-    ax_q1.title.set_fontsize(9.5)
+    # Bottom-right: QD1 p50 & p99 latency breakdown (safetensors vs WEX4 on U:, plus C: Gen5 and Qwen3.8 2 MiB)
+    ax_q1 = cs.axes(fig, t, [0.605, 0.135, 0.355, 0.27], 'QD1 latency: p50 (bar) & p99 (dot)')
+    ax_q1.title.set_fontsize(9.2)
     q1_rows = [
-        ('16 MiB · U: Gen4', 'U', 16, 'blue'),
-        ('16 MiB · C:+U:', 'C+U', 16, 'orange'),
-        ('16 MiB · C: Gen5', 'C', 16, 'aqua'),
-        ('4 MiB · U: Gen4', 'U', 4, 'blue'),
-        ('4 MiB · C: Gen5', 'C', 4, 'aqua'),
-        ('2 MiB · U: Gen4', 'U', 2, 'blue'),
-        ('2 MiB · C: Gen5', 'C', 2, 'aqua'),
+        ('V4.1 · safetensors (6r, U:)', st[('safetensors_6r', 1)]['p50_ms'], st[('safetensors_6r', 1)]['p99_ms'], 'gray'),
+        ('V4.1 · safetensors (2r, U:)', st[('safetensors_2r', 1)]['p50_ms'], st[('safetensors_2r', 1)]['p99_ms'], 'muted'),
+        ('V4.1 · WEX4 RAW (1r, U:)', st[('wex4_raw_1r', 1)]['p50_ms'], st[('wex4_raw_1r', 1)]['p99_ms'], 'blue'),
+        ('V4.1 · WEX4 WNR4 (1r, U:)', st[('wex4_wnr4_1r', 1)]['p50_ms'], st[('wex4_wnr4_1r', 1)]['p99_ms'], 'aqua'),
+        ('V4.1 · WEX4 16 MiB (C:)', data[('C', 16, 1)]['p50'], data[('C', 16, 1)]['p99'], 'orange'),
+        ('Q3.8 · WEX4 2 MiB (U:)', data[('U', 2, 1)]['p50'], data[('U', 2, 1)]['p99'], 'blue'),
+        ('Q3.8 · WEX4 2 MiB (C:)', data[('C', 2, 1)]['p50'], data[('C', 2, 1)]['p99'], 'aqua'),
     ]
     labels = [r[0] for r in q1_rows]
-    p50s = [data[(r[1], r[2], 1)]['p50'] for r in q1_rows]
-    p99s = [data[(r[1], r[2], 1)]['p99'] for r in q1_rows]
+    p50s = [r[1] for r in q1_rows]
+    p99s = [r[2] for r in q1_rows]
     cols = [t[r[3]] for r in q1_rows]
     n = len(q1_rows)
-    xmax = 5.4
+    xmax = 6.6
     ax_q1.set_xlim(0, xmax)
     ax_q1.set_ylim(n - 0.5, -0.5)
     ax_q1.set_yticks(range(n))
     ax_q1.set_yticklabels(labels)
-    ax_q1.tick_params(axis='y', labelsize=7.5, pad=5)
-    ax_q1.set_xticks([0, 1, 2, 3, 4])
-    ax_q1.set_xticklabels(['0', '1', '2', '3', '4 ms'])
-    ax_q1.tick_params(axis='x', labelsize=7.8)
+    ax_q1.tick_params(axis='y', labelsize=7.2, pad=5)
+    ax_q1.set_xticks([0, 1, 2, 3, 4, 5])
+    ax_q1.set_xticklabels(['0', '1', '2', '3', '4', '5 ms'])
+    ax_q1.tick_params(axis='x', labelsize=7.7)
     for i, (v50, v99, c) in enumerate(zip(p50s, p99s, cols)):
         ax_q1.barh(i, v50, height=0.52, color=c, alpha=0.88, zorder=3)
-        ax_q1.plot([v50, v99], [i, i], color=c, linewidth=1.5, zorder=4)
-        ax_q1.scatter([v99], [i], color=c, s=18, zorder=5)
-        ax_q1.text(v99 + 0.12, i, f'{v50:.2f} / {v99:.2f} ms', va='center', ha='left',
-                   fontsize=7.1, color=t['ink2'], zorder=5)
+        ax_q1.plot([v50, v99], [i, i], color=c, linewidth=1.45, zorder=4)
+        ax_q1.scatter([v99], [i], color=c, s=17, zorder=5)
+        ax_q1.text(v99 + 0.14, i, f'{v50:.2f} / {v99:.2f} ms', va='center', ha='left',
+                   fontsize=6.9, color=t['ink2'], zorder=5)
 
-    cs.footer(fig, t, 'Source: research/wex-rd-20261112/m1-probe.log (c/tools/wexio_probe.py, 2026-11-12, Windows 11, Ryzen 9 7950X3D;\n'
-              '120 / 477 / 954 random unbuffered reads per cell at 16 / 4 / 2 MiB). Values parsed directly from the log.', h)
+    cs.footer(fig, t, 'Sources: research/disk-latency-safetensors-20261129/results.json (160 real V4.1 experts on U:, 2026-11-29) and\n'
+              'research/wex-rd-20261112/m1-probe.log (C:/U:/C:+U:, 2026-11-12). Disk I/O only; WNR4 also takes ~0.11 ms GPU decode.', h)
     return fig
 
 
