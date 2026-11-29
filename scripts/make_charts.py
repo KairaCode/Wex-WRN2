@@ -354,8 +354,8 @@ def chart_disk_latency(t):
     # Top-middle: 2 MiB (~Qwen3.8 expert) C: vs U: vs C:+U:
     # Top-right: 16 MiB (~V4.1 expert) C: vs U: vs C:+U:
     specs = [
-        (2, '2 MiB (~Q3.8): C: / U: / C:+U:', [0.395, 0.53, 0.25, 0.28], 7.0, [0, 2, 4, 6]),
-        (16, '16 MiB (~V4.1): C: / U: / C:+U:', [0.705, 0.53, 0.25, 0.28], 88.0, [0, 20, 40, 60, 80]),
+        (2, 'WEX4 2 MiB (~Q3.8, C/U)', [0.395, 0.53, 0.25, 0.28], 7.0, [0, 2, 4, 6]),
+        (16, 'WEX4 16 MiB (~V4.1, C/U)', [0.705, 0.53, 0.25, 0.28], 88.0, [0, 20, 40, 60, 80]),
     ]
     for idx, (mib, title, rect, ymax, yticks) in enumerate(specs):
         ax = cs.axes(fig, t, rect, title)
@@ -424,17 +424,17 @@ def chart_disk_latency(t):
     for txt in leg_bw.get_texts():
         txt.set_color(t['ink2'])
 
-    # Bottom-right: QD1 p50 & p99 latency breakdown (safetensors vs WEX4 on U:, plus C: Gen5 and Qwen3.8 2 MiB)
+    # Bottom-right: QD1 p50 & p99 latency breakdown (consistent format colors + explicit format legend)
     ax_q1 = cs.axes(fig, t, [0.605, 0.135, 0.355, 0.27], 'QD1 latency: p50 (bar) & p99 (dot)')
     ax_q1.title.set_fontsize(9.2)
     q1_rows = [
         ('V4.1 · safetensors (6r, U:)', st[('safetensors_6r', 1)]['p50_ms'], st[('safetensors_6r', 1)]['p99_ms'], 'gray'),
-        ('V4.1 · safetensors (2r, U:)', st[('safetensors_2r', 1)]['p50_ms'], st[('safetensors_2r', 1)]['p99_ms'], 'muted'),
+        ('V4.1 · safetensors (2r, U:)', st[('safetensors_2r', 1)]['p50_ms'], st[('safetensors_2r', 1)]['p99_ms'], 'gray'),
         ('V4.1 · WEX4 RAW (1r, U:)', st[('wex4_raw_1r', 1)]['p50_ms'], st[('wex4_raw_1r', 1)]['p99_ms'], 'blue'),
         ('V4.1 · WEX4 WNR4 (1r, U:)', st[('wex4_wnr4_1r', 1)]['p50_ms'], st[('wex4_wnr4_1r', 1)]['p99_ms'], 'aqua'),
         ('V4.1 · WEX4 16 MiB (C:)', data[('C', 16, 1)]['p50'], data[('C', 16, 1)]['p99'], 'orange'),
         ('Q3.8 · WEX4 2 MiB (U:)', data[('U', 2, 1)]['p50'], data[('U', 2, 1)]['p99'], 'blue'),
-        ('Q3.8 · WEX4 2 MiB (C:)', data[('C', 2, 1)]['p50'], data[('C', 2, 1)]['p99'], 'aqua'),
+        ('Q3.8 · WEX4 2 MiB (C:)', data[('C', 2, 1)]['p50'], data[('C', 2, 1)]['p99'], 'orange'),
     ]
     labels = [r[0] for r in q1_rows]
     p50s = [r[1] for r in q1_rows]
@@ -456,6 +456,17 @@ def chart_disk_latency(t):
         ax_q1.scatter([v99], [i], color=c, s=17, zorder=5)
         ax_q1.text(v99 + 0.14, i, f'{v50:.2f} / {v99:.2f} ms', va='center', ha='left',
                    fontsize=6.9, color=t['ink2'], zorder=5)
+    from matplotlib.patches import Patch
+    q1_handles = [
+        Patch(facecolor=t['gray'], label='safetensors (U:)'),
+        Patch(facecolor=t['blue'], label='WEX4 RAW (U: Gen4)'),
+        Patch(facecolor=t['aqua'], label='WEX4 WNR4 (U: Gen4)'),
+        Patch(facecolor=t['orange'], label='WEX4 (C: Gen5)'),
+    ]
+    leg_q1 = ax_q1.legend(handles=q1_handles, loc='lower right', frameon=True, facecolor=t['surface'],
+                          edgecolor=t['border'], fontsize=6.2, handlelength=1.1, borderpad=0.35, labelspacing=0.25)
+    for txt in leg_q1.get_texts():
+        txt.set_color(t['ink2'])
 
     cs.footer(fig, t, 'Sources: research/disk-latency-safetensors-20261129/results.json (160 real V4.1 experts on U:, 2026-11-29) and\n'
               'research/wex-rd-20261112/m1-probe.log (C:/U:/C:+U:, 2026-11-12). Disk I/O only; WNR4 also takes ~0.11 ms GPU decode.', h)
