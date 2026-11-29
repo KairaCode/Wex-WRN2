@@ -177,6 +177,11 @@ The V4.1 switch report's own reading of its numbers: on this machine the second 
 </picture>
 
 <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/charts/disk-latency-dark.png">
+  <img alt="Five-panel chart: NVMe expert read latency (p50 and p99) and aggregate throughput from research/wex-rd-20261112/m1-probe.log (unbuffered overlapped random 4 KiB-aligned reads on V4.1 WEX4 containers, 2 GB per cell). Top row: p50 and p99 latency vs queue depth QD 1 to 16 for 2 MiB (Qwen3.8 expert size: QD1 p50/p99 0.47/1.27 ms on C: Gen5, 0.55/0.78 ms on U: Gen4), 4 MiB (V4.1 sub-read x4: 0.69/1.03 ms on C:, 0.82/0.94 ms on U:), and 16 MiB (V4.1 expert size: 1.98/3.00 ms on C:, 2.89/3.12 ms on U:; at QD16 p99 reaches 80.4 ms on U:). Bottom row: aggregate throughput peaking at 15.35-15.45 GB/s on dual-NVMe C:+U: (vs 10.34 GB/s C:, 6.55 GB/s U:) and QD1 p50/p99 breakdown." src="assets/charts/disk-latency-light.png" width="800">
+</picture>
+
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/charts/speed-dark.png">
   <img alt="Bar chart: tokens per second on an RTX 5090 (32 GB VRAM) with a Ryzen 9 7950X3D and 32 GB of DDR5-6200, Windows 11, engines built with gcc 16.2 and CUDA 13.4; drive U: is NVMe PCIe 4.0 (Gen4), C: NVMe PCIe 5.0 (Gen5), and U: + C: splits the expert reads 38/62. DeepSeek V4.1: raw WEX1 on U: 2.02, WNR2 on U: + C: 2.99, WEX4+WNR3 on U: + C: with sub-reads 3.84. Qwen3.8-Flash-Next, engine RAM budget 13 GB: FP8 experts on U: 4.39, MXFP4 WNR3 on U: 9.48, MXFP4 raw on U: 11.48, MXFP4 raw on U: + C: 12.45, MXFP4 WEX4 on U: + C: with arena and GPU-miss 19.00." src="assets/charts/speed-light.png" width="800">
 </picture>

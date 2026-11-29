@@ -184,6 +184,11 @@ Probe of 2026-11-12, `c/tools/wexio_probe.py` (in the engine since 2026-11-12): 
 
 Both drives together reach 13.8 GB/s at QD1 with 16 MiB requests and 15.3-15.5 GB/s at QD2 and deeper; C: alone goes from 8.25 to 10.3 GB/s at QD4, U: alone from 5.7 to about 6.5. At 16 MiB and QD1 the latency is 2.0 ms on C: and 2.9 ms on U:. The 38/62 split matches the speed ratio of the two drives.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/charts/disk-latency-dark.png">
+  <img alt="NVMe expert read latency (p50/p99) and throughput across 2, 4 and 16 MiB and QD 1 to 16 from research/wex-rd-20261112/m1-probe.log" src="../assets/charts/disk-latency-light.png" width="800">
+</picture>
+
 Earlier figures (2026-11-11, old README, raw output not here): C: (PCIe 5) 2.0 ms and 8.1 GB/s, U: (PCIe 4) 2.9 ms and 5.5 GB/s at QD1 with 16 MiB; with 4 reads in flight each read took 6.8-8.1 ms, so the 13 ms demand reads seen in engine logs were queueing behind prefetch reads, not slow drives. The probe above agrees.
 
 ## Linux read paths for expert records (2026-11-14, cloud VMs only)
