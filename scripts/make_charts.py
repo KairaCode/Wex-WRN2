@@ -8,6 +8,7 @@ Needs matplotlib. The measured numbers are copied from the pages named in each c
 sections); the test counts are read from wex4/vectors/MANIFEST.tsv and the CI workflow files when the script runs.
 Change a number here only together with its source page."""
 import collections
+import json
 import os
 import re
 import sys
@@ -125,45 +126,51 @@ def chart_codecs(t):
 
 def chart_wnr4_decode(t):
     # docs/BENCHMARKS.md, "WNR4 record codec: container sizes, ratio and decode speed":
-    # RTX 5090 (CUDA 13.4, sm_120), records resident in VRAM, kernel only. The I4 figures are those of the rerun
-    # of 2026-11-27 (research/wnr4-gpu-rerun-20261127: batch 32, and one record; where its 3 runs differ, their median).
+    # RTX 5090 (CUDA 13.4, sm_120), records resident in VRAM, kernel only.
+    # v2 figures are from the tracked rerun of 2026-11-27 (research/wnr4-gpu-rerun-20261127: I4 on real records,
+    # MX/NV on synthetic records drawn from the tracked WNM2 fixture; direct launch at largest batch, and 1-record).
+    # v1 MX/NV (real records) and WNR3 ref: research/wnr4-20261121; GG (real records): research/wnr4-gg-20261121.
     peak = [
-        ('WNR4-I4 · Qwen3.8 (G=32)', 347.0, 'aqua'),
-        ('WNR4-I4 · Qwen3.8 (G=16)', 345.5, 'aqua'),
-        ('WNR4-I4 · Qwen3.8 (G=4)', 339.9, 'aqua'),
-        ('WNR4-MX · Qwen3.8', 209.0, 'aqua'),
-        ('WNR4-MX · V4.1', 188.0, 'aqua'),
-        ('WNR4-NV · Qwen3.8', 149.0, 'aqua'),
-        ('WNR4-GG · Qwen3.8 whole', 133.0, 'aqua'),
-        ('WNR3 · V4.1 (ref)', 105.0, 'blue'),
-        ('WNR3 · Qwen3.8 (ref)', 91.0, 'blue'),
+        ('WNR4-MX v2 · V4.1 (G=32, synth)', 364.8, 'orange'),
+        ('WNR4-MX v2 · Qwen3.8 (G=32, synth)', 356.9, 'orange'),
+        ('WNR4-I4 v2 · Qwen3.8 (G=32, real)', 347.0, 'aqua'),
+        ('WNR4-I4 v2 · Qwen3.8 (G=4, real)', 339.9, 'aqua'),
+        ('WNR4-NV v2 · Qwen3.8 (G=32, synth)', 263.9, 'orange'),
+        ('WNR4-MX v1 · Qwen3.8 (real)', 209.0, 'blue'),
+        ('WNR4-MX v1 · V4.1 (real)', 188.0, 'blue'),
+        ('WNR4-NV v1 · Qwen3.8 (real)', 149.0, 'blue'),
+        ('WNR4-GG · Qwen3.8 whole (real)', 133.0, 'aqua'),
+        ('WNR3 · V4.1 (ref, real)', 105.0, 'gray'),
+        ('WNR3 · Qwen3.8 (ref, real)', 91.0, 'gray'),
     ]
-    h = 5.85
+    h = 6.35
     fig = cs.figure(t, h)
     cs.header(fig, t, 'WNR4 GPU decode: throughput and single-record latency',
               '32-lane warp-parallel rANS on RTX 5090 (CUDA 13.4, sm_120, kernel only, records in VRAM).\n'
-              'End-to-end PCIe 5 upload + decode from page-locked host memory: 48–60 GB/s (MX); I4: 70–72 GB/s reported, no tracked log.', h)
-    ax1 = cs.axes(fig, t, [0.265, 0.18, 0.30, 0.54], 'Peak kernel decode (GB/s)')
-    cs.hbars(ax1, [r[0] for r in peak], [r[1] for r in peak], [t[r[2]] for r in peak], t, 445,
+              'PCIe 5 end-to-end: 61–66 GB/s (MX/NV v2 synth, tracked); 48–60 GB/s (MX v1 real); I4 70–72 GB/s reported, no log.', h)
+    ax1 = cs.axes(fig, t, [0.305, 0.17, 0.275, 0.56], 'Peak kernel decode (GB/s)')
+    cs.hbars(ax1, [r[0] for r in peak], [r[1] for r in peak], [t[r[2]] for r in peak], t, 465,
              lambda v: f'{v:.0f}' if v == int(v) else f'{v:.1f}', height=0.58)
-    ax1.tick_params(axis='y', labelsize=8.1)
-    ax1.set_xticks([0, 100, 200, 300])
-    ax1.set_xticklabels(['0', '100', '200', '300 GB/s'])
+    ax1.tick_params(axis='y', labelsize=7.7)
+    ax1.set_xticks([0, 100, 200, 300, 400])
+    ax1.set_xticklabels(['0', '100', '200', '300', '400'])
 
-    ax2 = cs.axes(fig, t, [0.645, 0.18, 0.30, 0.54], '1-record latency vs G (ms)')
+    ax2 = cs.axes(fig, t, [0.655, 0.17, 0.295, 0.56], '1-record latency vs G (ms)')
     ax2.grid(axis='y', color=t['grid'], linewidth=0.8)
     ax2.grid(axis='x', color=t['grid'], linewidth=0.5, linestyle=':')
     series = [
-        ('I4 (Qwen3.8)', [4, 8, 16, 32, 64], [0.027, 0.046, 0.079, 0.146, 0.290], t['orange'], 's'),
-        ('MX (Qwen3.8)', [32, 64, 128, 256], [0.19, 0.37, 0.75, 1.44], t['aqua'], 'o'),
-        ('NV (Qwen3.8)', [32, 64, 128, 256], [0.25, 0.47, 0.90, 1.79], t['blue'], '^'),
-        ('GG (whole)', [32, 128], [0.234, 0.872], t['muted'], 'D'),
+        ('I4 v2 (real)', [4, 8, 16, 32, 64], [0.027, 0.046, 0.079, 0.146, 0.290], t['aqua'], 's', '-'),
+        ('MX v2 (synth)', [32, 128], [0.085, 0.316], t['orange'], 'o', '--'),
+        ('NV v2 (synth)', [32, 128], [0.140, 0.517], t['orange'], '^', ':'),
+        ('MX v1 (real)', [32, 64, 128, 256], [0.19, 0.37, 0.75, 1.44], t['blue'], 'o', '-'),
+        ('NV v1 (real)', [32, 64, 128, 256], [0.25, 0.47, 0.90, 1.79], t['blue'], '^', '--'),
+        ('GG (real)', [32, 128], [0.234, 0.872], t['gray'], 'D', '-'),
     ]
-    for name, gs, ms, col, mk in series:
-        ax2.plot(gs, ms, marker=mk, linewidth=2.0, markersize=5.0, color=col, label=name, zorder=4)
-    ax2.annotate('0.027 ms\n(G=4 prod)', xy=(4, 0.027), xytext=(4.8, 0.50),
-                 fontsize=7.6, fontweight='bold', color=t['orange'],
-                 arrowprops={'arrowstyle': '->', 'color': t['orange'], 'lw': 1.1, 'shrinkA': 2, 'shrinkB': 4})
+    for name, gs, ms, col, mk, ls in series:
+        ax2.plot(gs, ms, marker=mk, linestyle=ls, linewidth=1.9, markersize=4.6, color=col, label=name, zorder=4)
+    ax2.annotate('0.027 ms\n(I4 G=4)', xy=(4, 0.027), xytext=(4.8, 0.46),
+                 fontsize=7.5, fontweight='bold', color=t['aqua'],
+                 arrowprops={'arrowstyle': '->', 'color': t['aqua'], 'lw': 1.1, 'shrinkA': 2, 'shrinkB': 4})
     ax2.set_xscale('log', base=2)
     ax2.set_xticks([4, 8, 16, 32, 64, 128, 256])
     ax2.set_xticklabels(['4', '8', '16', '32', '64', '128', '256'])
@@ -172,13 +179,13 @@ def chart_wnr4_decode(t):
     ax2.set_yticks([0, 0.5, 1.0, 1.5, 2.0])
     ax2.set_yticklabels(['0', '0.5', '1.0', '1.5', '2.0 ms'])
     ax2.set_xlabel('tile group size G (cells/lane)', fontsize=8, color=t['muted'], labelpad=4)
-    ax2.tick_params(axis='y', labelsize=8.3, labelcolor=t['muted'], pad=4)
+    ax2.tick_params(axis='y', labelsize=8.2, labelcolor=t['muted'], pad=4)
     leg = ax2.legend(loc='upper left', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
-                     fontsize=7.6, handlelength=1.6, borderpad=0.5)
+                     fontsize=7.2, handlelength=1.8, borderpad=0.45)
     for txt in leg.get_texts():
         txt.set_color(t['ink2'])
-    cs.footer(fig, t, 'Sources: docs/BENCHMARKS.md ("WNR4 record codec"), research/wnr4-20261121 (MX/NV/V4.1, bench8/bench9),\n'
-              'research/wnr4-gg-20261121 (GG, batch 32), and research/wnr4-gpu-rerun-20261127 (I4 v2 kernel, median of its 3 runs). Kernel only; no RAM or drive.', h)
+    cs.footer(fig, t, 'Sources: docs/BENCHMARKS.md ("WNR4 record codec"), research/wnr4-gpu-rerun-20261127 (I4 v2 real; MX/NV v2 synth,\n'
+              'orange/dashed), research/wnr4-20261121 (MX/NV v1 real, WNR3 ref), research/wnr4-gg-20261121 (GG real). Kernel only.', h)
     return fig
 
 
@@ -274,10 +281,203 @@ def chart_tests(t):
     return fig
 
 
+def load_disk_probe():
+    """Parse research/wex-rd-20261112/m1-probe.log (c/tools/wexio_probe.py, 2026-11-12)."""
+    path = os.path.join(ROOT, 'research', 'wex-rd-20261112', 'm1-probe.log')
+    data = {}
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            parts = line.split()
+            if not parts or parts[0] == 'drives':
+                continue
+            drv, mib, qd, gbs, p50, p99, mean = (
+                parts[0], float(parts[1]), int(parts[2]),
+                float(parts[3]), float(parts[4]), float(parts[5]), float(parts[6]),
+            )
+            data[(drv, int(round(mib)), qd)] = dict(gbs=gbs, p50=p50, p99=p99, mean=mean)
+    return data
+
+
+def load_st_vs_wex():
+    """Parse research/disk-latency-safetensors-20261129/results.json (same-drive U: A/B, 2026-11-29)."""
+    path = os.path.join(ROOT, 'research', 'disk-latency-safetensors-20261129', 'results.json')
+    raw = json.load(open(path, encoding='utf-8'))['results']
+    return {(r['arm'], r['qd']): r for r in raw}
+
+
+def chart_disk_latency(t):
+    # research/disk-latency-safetensors-20261129/results.json (same-drive U: safetensors vs WEX4, 2026-11-29)
+    # and research/wex-rd-20261112/m1-probe.log (C: Gen5, U: Gen4, C:+U: dual-NVMe mirror, 2026-11-12).
+    data = load_disk_probe()
+    st = load_st_vs_wex()
+    qds = [1, 2, 4, 8, 16]
+    drives = [('C', 'C: Gen5', t['aqua'], 'o'), ('U', 'U: Gen4', t['blue'], 's'), ('C+U', 'C:+U: mirror', t['orange'], '^')]
+    h = 7.35
+    fig = cs.figure(t, h)
+    cs.header(fig, t, 'NVMe expert read latency: safetensors vs WEX4 and dual-NVMe',
+              'Unbuffered random 4 KiB-aligned reads on real DeepSeek V4.1 REAP-192 files (no OS page cache, no engine).\n'
+              'Solid = p50, dashed = p99. Same-drive A/B on U: (Gen4) + multi-drive mirror probe (C: Gen5, U: Gen4, C:+U:).', h)
+
+    # Top-left: SAME DRIVE U: safetensors (6r / 2r) vs WEX4 RAW (1r) vs WEX4 WNR4 (1r) across QD 1..16
+    ax_ab = cs.axes(fig, t, [0.085, 0.53, 0.255, 0.28], 'U: safetensors vs WEX4 (V4.1)')
+    ax_ab.title.set_fontsize(9.0)
+    ax_ab.grid(axis='y', color=t['grid'], linewidth=0.75)
+    ax_ab.grid(axis='x', color=t['grid'], linewidth=0.45, linestyle=':')
+    ab_arms = [
+        ('safetensors_6r', 'safetensors (6 reads)', t['gray'], 'D', '-'),
+        ('safetensors_2r', 'safetensors (2 coalesced)', t['muted'], 'v', ':'),
+        ('wex4_raw_1r', 'WEX4 RAW (1 read)', t['blue'], 's', '-'),
+        ('wex4_wnr4_1r', 'WEX4 WNR4 (1 read)', t['aqua'], 'o', '-'),
+    ]
+    for arm, label, col, mk, ls in ab_arms:
+        p50s = [st[(arm, q)]['p50_ms'] for q in qds]
+        p99s = [st[(arm, q)]['p99_ms'] for q in qds]
+        ax_ab.plot(qds, p50s, marker=mk, linestyle=ls, linewidth=1.85, markersize=4.1, color=col, label=label, zorder=4)
+        if arm in ('safetensors_6r', 'wex4_wnr4_1r'):
+            ax_ab.fill_between(qds, p50s, p99s, color=col, alpha=0.08, zorder=2)
+            ax_ab.plot(qds, p99s, linestyle='--', linewidth=1.05, color=col, alpha=0.8, zorder=3)
+    ax_ab.set_xscale('log', base=2)
+    ax_ab.set_xticks(qds)
+    ax_ab.set_xticklabels([str(q) for q in qds])
+    ax_ab.set_xlim(0.82, 19.5)
+    ax_ab.set_ylim(0, 68.0)
+    ax_ab.set_yticks([0, 20, 40, 60])
+    ax_ab.set_yticklabels(['0', '20', '40', '60 ms'])
+    ax_ab.tick_params(axis='y', labelsize=7.7, labelcolor=t['muted'], pad=3)
+    ax_ab.tick_params(axis='x', labelsize=7.7)
+    ax_ab.set_xlabel('queue depth (QD)', fontsize=7.5, color=t['muted'], labelpad=3)
+    leg_ab = ax_ab.legend(loc='upper left', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
+                          fontsize=6.6, handlelength=1.5, borderpad=0.35)
+    for txt in leg_ab.get_texts():
+        txt.set_color(t['ink2'])
+
+    # Top-middle: 2 MiB (~Qwen3.8 expert) C: vs U: vs C:+U:
+    # Top-right: 16 MiB (~V4.1 expert) C: vs U: vs C:+U:
+    specs = [
+        (2, 'WEX4 2 MiB (~Q3.8, C/U)', [0.395, 0.53, 0.25, 0.28], 7.0, [0, 2, 4, 6]),
+        (16, 'WEX4 16 MiB (~V4.1, C/U)', [0.705, 0.53, 0.25, 0.28], 88.0, [0, 20, 40, 60, 80]),
+    ]
+    for idx, (mib, title, rect, ymax, yticks) in enumerate(specs):
+        ax = cs.axes(fig, t, rect, title)
+        ax.title.set_fontsize(9.0)
+        ax.grid(axis='y', color=t['grid'], linewidth=0.75)
+        ax.grid(axis='x', color=t['grid'], linewidth=0.45, linestyle=':')
+        for drv, label, col, mk in drives:
+            p50s = [data[(drv, mib, q)]['p50'] for q in qds]
+            p99s = [data[(drv, mib, q)]['p99'] for q in qds]
+            ax.fill_between(qds, p50s, p99s, color=col, alpha=0.09, zorder=2)
+            ax.plot(qds, p50s, marker=mk, linewidth=1.85, markersize=4.1, color=col, label=label, zorder=4)
+            ax.plot(qds, p99s, linestyle='--', linewidth=1.15, color=col, alpha=0.85, zorder=3)
+        ax.set_xscale('log', base=2)
+        ax.set_xticks(qds)
+        ax.set_xticklabels([str(q) for q in qds])
+        ax.set_xlim(0.82, 19.5)
+        ax.set_ylim(0, ymax)
+        ax.set_yticks(yticks)
+        ax.set_yticklabels([f'{y} ms' if y == yticks[-1] else str(y) for y in yticks])
+        ax.tick_params(axis='y', labelsize=7.7, labelcolor=t['muted'], pad=3)
+        ax.tick_params(axis='x', labelsize=7.7)
+        ax.set_xlabel('queue depth (QD)', fontsize=7.5, color=t['muted'], labelpad=3)
+        if idx == 0:
+            leg = ax.legend(loc='upper left', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
+                            fontsize=6.8, handlelength=1.4, borderpad=0.35)
+            for txt in leg.get_texts():
+                txt.set_color(t['ink2'])
+        if mib == 16:
+            ax.annotate('U: p99 80.4 ms\n(queueing stall)', xy=(16, data[('U', 16, 16)]['p99']),
+                        xytext=(2.6, 65.0), fontsize=7.0, fontweight='bold', color=t['blue'],
+                        arrowprops={'arrowstyle': '->', 'color': t['blue'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
+
+    # Bottom-left: effective weight throughput vs QD (GB/s) — dual-NVMe + same-drive safetensors vs WEX4
+    ax_bw = cs.axes(fig, t, [0.085, 0.135, 0.375, 0.27], 'Effective weight throughput vs QD (GB/s)')
+    ax_bw.title.set_fontsize(9.2)
+    ax_bw.grid(axis='y', color=t['grid'], linewidth=0.75)
+    ax_bw.grid(axis='x', color=t['grid'], linewidth=0.45, linestyle=':')
+    ax_bw.plot(qds, [data[('C+U', 16, q)]['gbs'] for q in qds], marker='^', linewidth=1.9, markersize=4.3,
+               color=t['orange'], label='C:+U: WEX4 16 MiB', zorder=4)
+    ax_bw.plot(qds, [data[('C', 16, q)]['gbs'] for q in qds], marker='o', linewidth=1.8, markersize=4.1,
+               color=t['blue'], linestyle='--', label='C: Gen5 WEX4 16 MiB', zorder=4)
+    ax_bw.plot(qds, [st[('wex4_wnr4_1r', q)]['eff_gbs'] for q in qds], marker='o', linewidth=1.9, markersize=4.3,
+               color=t['aqua'], label='U: WEX4 WNR4 (eff.)', zorder=4)
+    ax_bw.plot(qds, [st[('wex4_raw_1r', q)]['eff_gbs'] for q in qds], marker='s', linewidth=1.5, markersize=3.8,
+               color=t['blue'], label='U: WEX4 RAW (1 read)', zorder=3)
+    ax_bw.plot(qds, [st[('safetensors_6r', q)]['eff_gbs'] for q in qds], marker='D', linewidth=1.6, markersize=3.8,
+               color=t['gray'], label='U: safetensors (6 reads)', zorder=3)
+    ax_bw.annotate('15.4 GB/s (C:+U:)', xy=(2, data[('C+U', 16, 2)]['gbs']), xytext=(2.8, 17.5),
+                   fontsize=7.0, fontweight='bold', color=t['orange'],
+                   arrowprops={'arrowstyle': '->', 'color': t['orange'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
+    ax_bw.annotate('7.71 GB/s (+17%\nover U: raw)', xy=(4, st[('wex4_wnr4_1r', 4)]['eff_gbs']), xytext=(5.5, 11.4),
+                   fontsize=6.8, fontweight='bold', color=t['aqua'],
+                   arrowprops={'arrowstyle': '->', 'color': t['aqua'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
+    ax_bw.set_xscale('log', base=2)
+    ax_bw.set_xticks(qds)
+    ax_bw.set_xticklabels([str(q) for q in qds])
+    ax_bw.set_xlim(0.82, 19.5)
+    ax_bw.set_ylim(0, 19.5)
+    ax_bw.set_yticks([0, 5, 10, 15])
+    ax_bw.set_yticklabels(['0', '5', '10', '15 GB/s'])
+    ax_bw.tick_params(axis='y', labelsize=7.7, labelcolor=t['muted'], pad=3)
+    ax_bw.tick_params(axis='x', labelsize=7.7)
+    ax_bw.set_xlabel('queue depth (QD)', fontsize=7.5, color=t['muted'], labelpad=3)
+    leg_bw = ax_bw.legend(loc='lower right', ncol=2, frameon=True, facecolor=t['surface'], edgecolor=t['border'],
+                          fontsize=6.3, handlelength=1.4, columnspacing=0.7, borderpad=0.32)
+    for txt in leg_bw.get_texts():
+        txt.set_color(t['ink2'])
+
+    # Bottom-right: QD1 p50 & p99 latency breakdown (consistent format colors + explicit format legend)
+    ax_q1 = cs.axes(fig, t, [0.605, 0.135, 0.355, 0.27], 'QD1 latency: p50 (bar) & p99 (dot)')
+    ax_q1.title.set_fontsize(9.2)
+    q1_rows = [
+        ('V4.1 · safetensors (6r, U:)', st[('safetensors_6r', 1)]['p50_ms'], st[('safetensors_6r', 1)]['p99_ms'], 'gray'),
+        ('V4.1 · safetensors (2r, U:)', st[('safetensors_2r', 1)]['p50_ms'], st[('safetensors_2r', 1)]['p99_ms'], 'gray'),
+        ('V4.1 · WEX4 RAW (1r, U:)', st[('wex4_raw_1r', 1)]['p50_ms'], st[('wex4_raw_1r', 1)]['p99_ms'], 'blue'),
+        ('V4.1 · WEX4 WNR4 (1r, U:)', st[('wex4_wnr4_1r', 1)]['p50_ms'], st[('wex4_wnr4_1r', 1)]['p99_ms'], 'aqua'),
+        ('V4.1 · WEX4 16 MiB (C:)', data[('C', 16, 1)]['p50'], data[('C', 16, 1)]['p99'], 'orange'),
+        ('Q3.8 · WEX4 2 MiB (U:)', data[('U', 2, 1)]['p50'], data[('U', 2, 1)]['p99'], 'blue'),
+        ('Q3.8 · WEX4 2 MiB (C:)', data[('C', 2, 1)]['p50'], data[('C', 2, 1)]['p99'], 'orange'),
+    ]
+    labels = [r[0] for r in q1_rows]
+    p50s = [r[1] for r in q1_rows]
+    p99s = [r[2] for r in q1_rows]
+    cols = [t[r[3]] for r in q1_rows]
+    n = len(q1_rows)
+    xmax = 6.6
+    ax_q1.set_xlim(0, xmax)
+    ax_q1.set_ylim(n - 0.5, -0.5)
+    ax_q1.set_yticks(range(n))
+    ax_q1.set_yticklabels(labels)
+    ax_q1.tick_params(axis='y', labelsize=7.2, pad=5)
+    ax_q1.set_xticks([0, 1, 2, 3, 4, 5])
+    ax_q1.set_xticklabels(['0', '1', '2', '3', '4', '5 ms'])
+    ax_q1.tick_params(axis='x', labelsize=7.7)
+    for i, (v50, v99, c) in enumerate(zip(p50s, p99s, cols)):
+        ax_q1.barh(i, v50, height=0.52, color=c, alpha=0.88, zorder=3)
+        ax_q1.plot([v50, v99], [i, i], color=c, linewidth=1.45, zorder=4)
+        ax_q1.scatter([v99], [i], color=c, s=17, zorder=5)
+        ax_q1.text(v99 + 0.14, i, f'{v50:.2f} / {v99:.2f} ms', va='center', ha='left',
+                   fontsize=6.9, color=t['ink2'], zorder=5)
+    from matplotlib.patches import Patch
+    q1_handles = [
+        Patch(facecolor=t['gray'], label='safetensors (U:)'),
+        Patch(facecolor=t['blue'], label='WEX4 RAW (U: Gen4)'),
+        Patch(facecolor=t['aqua'], label='WEX4 WNR4 (U: Gen4)'),
+        Patch(facecolor=t['orange'], label='WEX4 (C: Gen5)'),
+    ]
+    leg_q1 = ax_q1.legend(handles=q1_handles, loc='lower right', frameon=True, facecolor=t['surface'],
+                          edgecolor=t['border'], fontsize=6.2, handlelength=1.1, borderpad=0.35, labelspacing=0.25)
+    for txt in leg_q1.get_texts():
+        txt.set_color(t['ink2'])
+
+    cs.footer(fig, t, 'Sources: research/disk-latency-safetensors-20261129/results.json (160 real V4.1 experts on U:, 2026-11-29) and\n'
+              'research/wex-rd-20261112/m1-probe.log (C:/U:/C:+U:, 2026-11-12). Disk I/O only; WNR4 also takes ~0.11 ms GPU decode.', h)
+    return fig
+
+
 CHARTS = {
     'sizes': chart_sizes,
     'codecs': chart_codecs,
     'wnr4-decode': chart_wnr4_decode,
+    'disk-latency': chart_disk_latency,
     'speed': chart_speed,
     'tests': chart_tests,
 }

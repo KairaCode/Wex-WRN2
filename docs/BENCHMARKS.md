@@ -184,6 +184,13 @@ Probe of 2026-11-12, `c/tools/wexio_probe.py` (in the engine since 2026-11-12): 
 
 Both drives together reach 13.8 GB/s at QD1 with 16 MiB requests and 15.3-15.5 GB/s at QD2 and deeper; C: alone goes from 8.25 to 10.3 GB/s at QD4, U: alone from 5.7 to about 6.5. At 16 MiB and QD1 the latency is 2.0 ms on C: and 2.9 ms on U:. The 38/62 split matches the speed ratio of the two drives.
 
+**Same-drive `safetensors` vs `WEX4` A/B on `U:` (2026-11-29).** 160 random DeepSeek V4.1 REAP-192 experts (18,800,640 B decoded each), `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` on every arm (no OS page cache, no engine running; [research/disk-latency-safetensors-20261129](../research/disk-latency-safetensors-20261129/README.md)). At QD1, collapsing 6 unaligned tensor reads into 1 aligned WEX4 RAW read cuts `p50` latency from **3.88 ms** (4.81 GB/s) to **3.25 ms** (5.48 GB/s, −16.2%; best-case 2 coalesced safetensors reads: 3.53 ms / 5.27 GB/s), and `WEX4 WNR4` cuts it further to **2.78 ms** (**6.37 GB/s** effective, −28.4%). At QD2–QD8, uncompressed arms saturate `U:` at 6.56 GB/s while `WEX4 WNR4` delivers **7.70–7.71 GB/s** of decoded weights (+17.4%) with lower `p50` at every queue depth (`19.42` vs `22.86 ms` at QD8).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/charts/disk-latency-dark.png">
+  <img alt="NVMe expert read latency (p50/p99) and throughput: same-drive safetensors vs WEX4 A/B on U: (2026-11-29) and dual-NVMe mirror probe C:/U:/C:+U: (2026-11-12)" src="../assets/charts/disk-latency-light.png" width="800">
+</picture>
+
 Earlier figures (2026-11-11, old README, raw output not here): C: (PCIe 5) 2.0 ms and 8.1 GB/s, U: (PCIe 4) 2.9 ms and 5.5 GB/s at QD1 with 16 MiB; with 4 reads in flight each read took 6.8-8.1 ms, so the 13 ms demand reads seen in engine logs were queueing behind prefetch reads, not slow drives. The probe above agrees.
 
 ## Linux read paths for expert records (2026-11-14, cloud VMs only)
@@ -299,7 +306,7 @@ The same `bench/wex_io.py` and container on macOS, through the calls macOS has: 
 
 All 11 paths read records whose SHA-256 matched the index. On these virtual machines `F_NOCACHE` on 1 thread was 2.56x to 3.53x the page-cache `pread` and faster than it in 31 of the 33 rounds of the three runs; page-cache threads gained 1.16x to 1.60x (4 and 8 threads); `F_RDAHEAD` off and `F_RDADVISE` gave 0.90x to 1.16x, faster than row 1 in about half of the rounds. The ranges are wide and overlap, and "cold" is the cache of the virtual machine only: the first pass of a round, the only one whose records no earlier pass of the round had read, was one of the two slowest of its row in 30 of the 33 rounds, on every kind of row, and `F_NOCACHE` on 1 thread took 2.3 ms per 13.4 MB record (median), close to the 1.7 ms of the warm page cache. A cache below the virtual machine, most likely the host's, served part of the reads; that is an interpretation, the host cannot be seen from inside. An earlier set of three runs with 5 rounds, where the rotation put the slow first places of a round on page-cache rows only, is kept in the research folder and not used here. The store was not changed. **Not measured:** a Mac outside a virtual machine (its SSD), an Intel Mac, an external drive, a run in which every pass reads records no earlier pass read, and any engine.
 
-## WNR4 record codec: container sizes, ratio and decode speed (2026-11-21 to 2026-11-26)
+## WNR4 record codec: container sizes, ratio and decode speed (2026-11-21 to 2026-11-27)
 
 WNR4 (codec 8, [WNR4-SPEC.md](WNR4-SPEC.md)) defines four record kinds: **MX** (MXFP4), **NV** (NVFP4), **GG** (GGUF 2-bit/4-bit slices) and **I4** (int4-g64). Whole-model WEX4+WNR4 containers have been built for DeepSeek V4.1 REAP-192 (MX), Qwen3.8-Flash-Next MXFP4 (MX), Qwen3.8-Flash-Next INT4-g64 (I4: `G=4` production and `G=32` archive) and Qwen3.8-Flash-Next UD-IQ1_M (GG); CPU/CUDA decode is wired in the maintainer's engine tree for kind MX (DeepSeek, helper feature 64) and kind I4 (`qwen38`, helper feature 128, live-verified on RTX 5090). Sources: kinds MX and NV from section 5 of [wnr4-research-20261121.md](reports/wnr4-research-20261121.md) and [research/wnr4-20261121](../research/wnr4-20261121/README.md) (RTX 5090 with 170 SMs, CUDA 13.4, `sm_120`; Ryzen 9 7950X3D); kind GG from [research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md); kind I4 from [research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md) and 2026-11-26 v2 CUDA / engine verification runs. Code and build commands: [wnr4/README.md](../wnr4/README.md).
 
@@ -342,6 +349,17 @@ For one record alone at G = 128 WNR3's kernels are slightly faster (4.3 against 
 | WNR4 helper, asynchronous, two batches in flight | 51.6 at batch 32, 45.9 at 16 | 49.6 at batch 32 | 55.6 at batch 8 |
 | WNR4 helper, synchronous call | 33.8 at batch 32, 43.1 at 64 | | 41.5 at batch 8, 45.0 at 16 |
 | WNR3 production helper, synchronous, same run | 28.3 at batch 32 | no GPU path | 42.9 at batch 8, 47.1 at 16 |
+
+**Kinds MX and NV, CUDA v2 kernel and bridge (rerun of 2026-11-27, synthetic records).** `wnr4/wnr4_cuda.cuh` + `wnr4/tools/wnr4_cuda_bridge.cu` (ABI 6, 0 spills / 0 stack frame across all 60 MX/NV instantiations), measured on the same RTX 5090 (CUDA 13.4, `sm_120`, L2 96 MiB flushed before each launch, median of 20 kernel launches or 15 bridge calls) on **synthetic** packs drawn from the tracked WNM2 fixture (`wnr4/tests/test_wnr4_gpu.cu`, `pb=5`, record-level direct launch; job-list launch is within 2% in every row). Log: [research/wnr4-gpu-rerun-20261127/results/mxnv.log](../research/wnr4-gpu-rerun-20261127/results/mxnv.log). No real MXFP4 or NVFP4 record was decoded in this rerun; the real-record figures remain the v1 tables above.
+
+| pack (synthetic; 64 records, V4.1: 16) | stored / raw | 1 record (kernel) | b 8 | b 16 | b 32 | b 64 | bridge async2 (largest batch) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Qwen3.8 MX, G = 32 | 0.85176 | **0.085 ms** (30.6 GB/s) | 210.8 | 326.9 | 353.1 | **356.9** | **65.3 GB/s** |
+| Qwen3.8 MX, G = 128 | 0.85005 | **0.316 ms** (8.3 GB/s) | 65.1 | 127.2 | 218.6 | **339.3** | **64.9 GB/s** |
+| Qwen3.8 NV, G = 32 | 0.89187 | **0.140 ms** (19.7 GB/s) | 145.1 | 255.8 | 259.6 | **263.9** | **60.9 GB/s** |
+| Qwen3.8 NV, G = 128 | 0.88479 | **0.517 ms** (5.3 GB/s) | 42.4 | 82.6 | 149.2 | **257.6** | **61.9 GB/s** |
+| V4.1 MX, G = 32 | 0.85089 | **0.105 ms** (178.6 GB/s) | 301.0 | **364.8** (job-list 366.6) | — | — | **65.7 GB/s** |
+| V4.1 MX, G = 128 | 0.84880 | **0.329 ms** (57.2 GB/s) | 289.2 | **323.1** | — | — | **65.7 GB/s** |
 
 **Kinds MX and NV, CPU** (reference decoder, scalar with an AVX2 16-symbol search, OpenMP over tiles; `cpu-*.log`): 0.057-0.060 GB/s per thread on the MXFP4 records (0.050-0.051 on NVFP4), 2.2x WNR3's reference decoder (0.027); with 16-32 threads 0.71 GB/s on a batch of 64 Qwen3.8 MX records, 0.60 on a batch of 64 NVFP4 records and 0.63 on a batch of 8 V4.1 records. That is above the shipped WNR3 fast decoder's 0.15-0.5 GB/s, but a fallback: a SIMD lane-parallel decoder is not written.
 
