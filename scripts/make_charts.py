@@ -125,45 +125,51 @@ def chart_codecs(t):
 
 def chart_wnr4_decode(t):
     # docs/BENCHMARKS.md, "WNR4 record codec: container sizes, ratio and decode speed":
-    # RTX 5090 (CUDA 13.4, sm_120), records resident in VRAM, kernel only. The I4 figures are those of the rerun
-    # of 2026-11-27 (research/wnr4-gpu-rerun-20261127: batch 32, and one record; where its 3 runs differ, their median).
+    # RTX 5090 (CUDA 13.4, sm_120), records resident in VRAM, kernel only.
+    # v2 figures are from the tracked rerun of 2026-11-27 (research/wnr4-gpu-rerun-20261127: I4 on real records,
+    # MX/NV on synthetic records drawn from the tracked WNM2 fixture; direct launch at largest batch, and 1-record).
+    # v1 MX/NV (real records) and WNR3 ref: research/wnr4-20261121; GG (real records): research/wnr4-gg-20261121.
     peak = [
-        ('WNR4-I4 · Qwen3.8 (G=32)', 347.0, 'aqua'),
-        ('WNR4-I4 · Qwen3.8 (G=16)', 345.5, 'aqua'),
-        ('WNR4-I4 · Qwen3.8 (G=4)', 339.9, 'aqua'),
-        ('WNR4-MX · Qwen3.8', 209.0, 'aqua'),
-        ('WNR4-MX · V4.1', 188.0, 'aqua'),
-        ('WNR4-NV · Qwen3.8', 149.0, 'aqua'),
-        ('WNR4-GG · Qwen3.8 whole', 133.0, 'aqua'),
-        ('WNR3 · V4.1 (ref)', 105.0, 'blue'),
-        ('WNR3 · Qwen3.8 (ref)', 91.0, 'blue'),
+        ('WNR4-MX v2 · V4.1 (G=32, synth)', 364.8, 'orange'),
+        ('WNR4-MX v2 · Qwen3.8 (G=32, synth)', 356.9, 'orange'),
+        ('WNR4-I4 v2 · Qwen3.8 (G=32, real)', 347.0, 'aqua'),
+        ('WNR4-I4 v2 · Qwen3.8 (G=4, real)', 339.9, 'aqua'),
+        ('WNR4-NV v2 · Qwen3.8 (G=32, synth)', 263.9, 'orange'),
+        ('WNR4-MX v1 · Qwen3.8 (real)', 209.0, 'blue'),
+        ('WNR4-MX v1 · V4.1 (real)', 188.0, 'blue'),
+        ('WNR4-NV v1 · Qwen3.8 (real)', 149.0, 'blue'),
+        ('WNR4-GG · Qwen3.8 whole (real)', 133.0, 'aqua'),
+        ('WNR3 · V4.1 (ref, real)', 105.0, 'gray'),
+        ('WNR3 · Qwen3.8 (ref, real)', 91.0, 'gray'),
     ]
-    h = 5.85
+    h = 6.35
     fig = cs.figure(t, h)
     cs.header(fig, t, 'WNR4 GPU decode: throughput and single-record latency',
               '32-lane warp-parallel rANS on RTX 5090 (CUDA 13.4, sm_120, kernel only, records in VRAM).\n'
-              'End-to-end PCIe 5 upload + decode from page-locked host memory: 48–60 GB/s (MX); I4: 70–72 GB/s reported, no tracked log.', h)
-    ax1 = cs.axes(fig, t, [0.265, 0.18, 0.30, 0.54], 'Peak kernel decode (GB/s)')
-    cs.hbars(ax1, [r[0] for r in peak], [r[1] for r in peak], [t[r[2]] for r in peak], t, 445,
+              'PCIe 5 end-to-end: 61–66 GB/s (MX/NV v2 synth, tracked); 48–60 GB/s (MX v1 real); I4 70–72 GB/s reported, no log.', h)
+    ax1 = cs.axes(fig, t, [0.305, 0.17, 0.275, 0.56], 'Peak kernel decode (GB/s)')
+    cs.hbars(ax1, [r[0] for r in peak], [r[1] for r in peak], [t[r[2]] for r in peak], t, 465,
              lambda v: f'{v:.0f}' if v == int(v) else f'{v:.1f}', height=0.58)
-    ax1.tick_params(axis='y', labelsize=8.1)
-    ax1.set_xticks([0, 100, 200, 300])
-    ax1.set_xticklabels(['0', '100', '200', '300 GB/s'])
+    ax1.tick_params(axis='y', labelsize=7.7)
+    ax1.set_xticks([0, 100, 200, 300, 400])
+    ax1.set_xticklabels(['0', '100', '200', '300', '400'])
 
-    ax2 = cs.axes(fig, t, [0.645, 0.18, 0.30, 0.54], '1-record latency vs G (ms)')
+    ax2 = cs.axes(fig, t, [0.655, 0.17, 0.295, 0.56], '1-record latency vs G (ms)')
     ax2.grid(axis='y', color=t['grid'], linewidth=0.8)
     ax2.grid(axis='x', color=t['grid'], linewidth=0.5, linestyle=':')
     series = [
-        ('I4 (Qwen3.8)', [4, 8, 16, 32, 64], [0.027, 0.046, 0.079, 0.146, 0.290], t['orange'], 's'),
-        ('MX (Qwen3.8)', [32, 64, 128, 256], [0.19, 0.37, 0.75, 1.44], t['aqua'], 'o'),
-        ('NV (Qwen3.8)', [32, 64, 128, 256], [0.25, 0.47, 0.90, 1.79], t['blue'], '^'),
-        ('GG (whole)', [32, 128], [0.234, 0.872], t['muted'], 'D'),
+        ('I4 v2 (real)', [4, 8, 16, 32, 64], [0.027, 0.046, 0.079, 0.146, 0.290], t['aqua'], 's', '-'),
+        ('MX v2 (synth)', [32, 128], [0.085, 0.316], t['orange'], 'o', '--'),
+        ('NV v2 (synth)', [32, 128], [0.140, 0.517], t['orange'], '^', ':'),
+        ('MX v1 (real)', [32, 64, 128, 256], [0.19, 0.37, 0.75, 1.44], t['blue'], 'o', '-'),
+        ('NV v1 (real)', [32, 64, 128, 256], [0.25, 0.47, 0.90, 1.79], t['blue'], '^', '--'),
+        ('GG (real)', [32, 128], [0.234, 0.872], t['gray'], 'D', '-'),
     ]
-    for name, gs, ms, col, mk in series:
-        ax2.plot(gs, ms, marker=mk, linewidth=2.0, markersize=5.0, color=col, label=name, zorder=4)
-    ax2.annotate('0.027 ms\n(G=4 prod)', xy=(4, 0.027), xytext=(4.8, 0.50),
-                 fontsize=7.6, fontweight='bold', color=t['orange'],
-                 arrowprops={'arrowstyle': '->', 'color': t['orange'], 'lw': 1.1, 'shrinkA': 2, 'shrinkB': 4})
+    for name, gs, ms, col, mk, ls in series:
+        ax2.plot(gs, ms, marker=mk, linestyle=ls, linewidth=1.9, markersize=4.6, color=col, label=name, zorder=4)
+    ax2.annotate('0.027 ms\n(I4 G=4)', xy=(4, 0.027), xytext=(4.8, 0.46),
+                 fontsize=7.5, fontweight='bold', color=t['aqua'],
+                 arrowprops={'arrowstyle': '->', 'color': t['aqua'], 'lw': 1.1, 'shrinkA': 2, 'shrinkB': 4})
     ax2.set_xscale('log', base=2)
     ax2.set_xticks([4, 8, 16, 32, 64, 128, 256])
     ax2.set_xticklabels(['4', '8', '16', '32', '64', '128', '256'])
@@ -172,13 +178,13 @@ def chart_wnr4_decode(t):
     ax2.set_yticks([0, 0.5, 1.0, 1.5, 2.0])
     ax2.set_yticklabels(['0', '0.5', '1.0', '1.5', '2.0 ms'])
     ax2.set_xlabel('tile group size G (cells/lane)', fontsize=8, color=t['muted'], labelpad=4)
-    ax2.tick_params(axis='y', labelsize=8.3, labelcolor=t['muted'], pad=4)
+    ax2.tick_params(axis='y', labelsize=8.2, labelcolor=t['muted'], pad=4)
     leg = ax2.legend(loc='upper left', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
-                     fontsize=7.6, handlelength=1.6, borderpad=0.5)
+                     fontsize=7.2, handlelength=1.8, borderpad=0.45)
     for txt in leg.get_texts():
         txt.set_color(t['ink2'])
-    cs.footer(fig, t, 'Sources: docs/BENCHMARKS.md ("WNR4 record codec"), research/wnr4-20261121 (MX/NV/V4.1, bench8/bench9),\n'
-              'research/wnr4-gg-20261121 (GG, batch 32), and research/wnr4-gpu-rerun-20261127 (I4 v2 kernel, median of its 3 runs). Kernel only; no RAM or drive.', h)
+    cs.footer(fig, t, 'Sources: docs/BENCHMARKS.md ("WNR4 record codec"), research/wnr4-gpu-rerun-20261127 (I4 v2 real; MX/NV v2 synth,\n'
+              'orange/dashed), research/wnr4-20261121 (MX/NV v1 real, WNR3 ref), research/wnr4-gg-20261121 (GG real). Kernel only.', h)
     return fig
 
 
