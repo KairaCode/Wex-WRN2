@@ -57,7 +57,17 @@ case "${UNAME_S}" in
         ;;
 esac
 
-BASE_CFLAGS="-std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I${LIBWEX_DIR}/include -I${LIBWEX_DIR}/src -I${LIBWEX_DIR}/../c ${WEX_CFLAGS:-}"
+BASE_CFLAGS=(
+    -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
+    "-I${LIBWEX_DIR}/include"
+    "-I${LIBWEX_DIR}/src"
+    "-I${LIBWEX_DIR}/../c"
+)
+if [ -n "${WEX_CFLAGS:-}" ]; then
+    # shellcheck disable=SC2206
+    EXTRA_CFLAGS=( ${WEX_CFLAGS} )
+    BASE_CFLAGS+=( "${EXTRA_CFLAGS[@]}" )
+fi
 CORE_SRCS=(
     "${LIBWEX_DIR}/src/wex_store.c"
     "${LIBWEX_DIR}/src/wex_cache.c"
@@ -78,30 +88,30 @@ fi
 
 echo "[libwex] Building libwex (${CC}, ${UNAME_S}) in ${BUILD_DIR}..."
 # shellcheck disable=SC2086
-"${CC}" ${BASE_CFLAGS} ${DLL_CFLAGS} ${SHARED_FLAGS} "${CORE_SRCS[@]}" ${SYS_LDFLAGS} -o "${LIB_PATH}"
+"${CC}" "${BASE_CFLAGS[@]}" ${DLL_CFLAGS} ${SHARED_FLAGS} "${CORE_SRCS[@]}" ${SYS_LDFLAGS} -o "${LIB_PATH}"
 
 echo "[libwex] Building & running test_libwex_io..."
 # shellcheck disable=SC2086
-"${CC}" ${BASE_CFLAGS} "${LIBWEX_DIR}/tests/test_libwex_io.c" "${IO_SRC}" "${LIBWEX_DIR}/src/wex_verify.c" ${SYS_LDFLAGS} -o "${BUILD_DIR}/test_libwex_io${EXE_EXT}"
+"${CC}" "${BASE_CFLAGS[@]}" "${LIBWEX_DIR}/tests/test_libwex_io.c" "${IO_SRC}" "${LIBWEX_DIR}/src/wex_verify.c" ${SYS_LDFLAGS} -o "${BUILD_DIR}/test_libwex_io${EXE_EXT}"
 "${BUILD_DIR}/test_libwex_io${EXE_EXT}"
 
 echo "[libwex] Building & running test_libwex_c..."
 # shellcheck disable=SC2086
-"${CC}" ${BASE_CFLAGS} "${LIBWEX_DIR}/tests/test_libwex_c.c" "${CORE_SRCS[@]}" ${SYS_LDFLAGS} -o "${BUILD_DIR}/test_libwex_c${EXE_EXT}"
+"${CC}" "${BASE_CFLAGS[@]}" "${LIBWEX_DIR}/tests/test_libwex_c.c" "${CORE_SRCS[@]}" ${SYS_LDFLAGS} -o "${BUILD_DIR}/test_libwex_c${EXE_EXT}"
 (cd "${BUILD_DIR}" && "./test_libwex_c${EXE_EXT}" --lib "./libwex${LIB_EXT}")
 
 echo "[libwex] Building & running colibri shim test..."
 # shellcheck disable=SC2086
-"${CC}" ${BASE_CFLAGS} -I"${LIBWEX_DIR}/adapters/colibri" "${LIBWEX_DIR}/adapters/colibri/test_colibri_shim.c" ${SYS_LDFLAGS} -o "${BUILD_DIR}/test_colibri_shim${EXE_EXT}"
+"${CC}" "${BASE_CFLAGS[@]}" "-I${LIBWEX_DIR}/adapters/colibri" "${LIBWEX_DIR}/adapters/colibri/test_colibri_shim.c" ${SYS_LDFLAGS} -o "${BUILD_DIR}/test_colibri_shim${EXE_EXT}"
 "${BUILD_DIR}/test_colibri_shim${EXE_EXT}" --lib "${NATIVE_LIB_PATH}" --cuda 0 --file "${NATIVE_BUILD_DIR}/colibri_shim_test_mx.wex4"
 
 echo "[libwex] Building & running ggml-wex plugin test..."
 MATH_LD=""
 if [ "${IS_WIN}" -eq 0 ]; then MATH_LD="-lm"; fi
 # shellcheck disable=SC2086
-"${CC}" ${BASE_CFLAGS} ${GGML_DLL_CFLAGS} ${SHARED_FLAGS} -I"${LIBWEX_DIR}/adapters/ggml-wex" "${LIBWEX_DIR}/adapters/ggml-wex/ggml_wex.c" ${SYS_LDFLAGS} ${MATH_LD} -o "${GGML_LIB_PATH}"
+"${CC}" "${BASE_CFLAGS[@]}" ${GGML_DLL_CFLAGS} ${SHARED_FLAGS} "-I${LIBWEX_DIR}/adapters/ggml-wex" "${LIBWEX_DIR}/adapters/ggml-wex/ggml_wex.c" ${SYS_LDFLAGS} ${MATH_LD} -o "${GGML_LIB_PATH}"
 # shellcheck disable=SC2086
-"${CC}" ${BASE_CFLAGS} -I"${LIBWEX_DIR}/adapters/ggml-wex" "${LIBWEX_DIR}/adapters/ggml-wex/test_ggml_wex.c" ${SYS_LDFLAGS} ${MATH_LD} -o "${BUILD_DIR}/test_ggml_wex${EXE_EXT}"
+"${CC}" "${BASE_CFLAGS[@]}" "-I${LIBWEX_DIR}/adapters/ggml-wex" "${LIBWEX_DIR}/adapters/ggml-wex/test_ggml_wex.c" ${SYS_LDFLAGS} ${MATH_LD} -o "${BUILD_DIR}/test_ggml_wex${EXE_EXT}"
 "${BUILD_DIR}/test_ggml_wex${EXE_EXT}" --plugin "${NATIVE_GGML_PATH}" --lib "${NATIVE_LIB_PATH}" --cuda 0 --file "${NATIVE_BUILD_DIR}/ggml_wex_test_wnr4gg.wex4"
 
 PY_BIN="${PYTHON:-}"

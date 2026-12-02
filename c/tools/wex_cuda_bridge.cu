@@ -178,43 +178,47 @@ struct WexCudaSingle {
 struct WexCudaNr2Model {
     uint32_t id;
     unsigned char blob[WEX_NR2_MODEL_BYTES];
-    unsigned char *tables[WEX_CUDA_NR2_MAX_DEVICES];
+    std::atomic<unsigned char *> tables[WEX_CUDA_NR2_MAX_DEVICES];
 };
 static std::mutex wex_cuda_nr2_mutex;
 static WexCudaNr2Model *wex_cuda_nr2_models[WEX_CUDA_NR2_MAX_MODELS];
-static int wex_cuda_nr2_count;
+static std::atomic<int> wex_cuda_nr2_count{0};
 
-static WexCudaNr2Model *wex_cuda_nr2_find(uint32_t id) {   /* caller holds the mutex */
-    for(int i=0;i<wex_cuda_nr2_count;i++) if(wex_cuda_nr2_models[i]->id==id) return wex_cuda_nr2_models[i];
+static WexCudaNr2Model *wex_cuda_nr2_find(uint32_t id) {
+    const int count=wex_cuda_nr2_count.load(std::memory_order_acquire);
+    for(int i=0;i<count;i++) if(wex_cuda_nr2_models[i]->id==id) return wex_cuda_nr2_models[i];
     return nullptr;
 }
 
 /* 0 and the device tables of model `id` on the current device `device`,
  * building them on `stream` the first time; 1 if the model is not registered
- * or CUDA fails. */
+ * or CUDA fails. Fast path is lock-free once tables are published. */
 static int wex_cuda_nr2_tables(uint32_t id,int device,cudaStream_t stream,WexCudaNr2Tables *tables) {
-    std::lock_guard<std::mutex> lock(wex_cuda_nr2_mutex);
+    if(device<0 || device>=WEX_CUDA_NR2_MAX_DEVICES) return 1;
     WexCudaNr2Model *model=wex_cuda_nr2_find(id);
-    if(!model || device<0 || device>=WEX_CUDA_NR2_MAX_DEVICES) return 1;
+    if(!model) return 1;
     const int buckets=WEX_CUDA_NR2_LOOKUP==0;
-    if(!model->tables[device]) {
-        unsigned char *base=nullptr;
-        if(cudaMalloc((void**)&base,wex_cuda_nr2_table_bytes(buckets))!=cudaSuccess) { (void)cudaGetLastError(); return 1; }
-        WexCudaNr2Tables built;
-        if(cudaMemcpyAsync(base,model->blob,WEX_NR2_MODEL_BYTES,cudaMemcpyHostToDevice,stream)!=cudaSuccess ||
-           wex_cuda_build_nr2_tables(base,buckets,stream,&built)!=cudaSuccess ||
-           cudaStreamSynchronize(stream)!=cudaSuccess) {
-            (void)cudaGetLastError(); cudaStreamSynchronize(stream); cudaFree(base); (void)cudaGetLastError();
-            return 1;
+    unsigned char *base=model->tables[device].load(std::memory_order_acquire);
+    if(!base) {
+        std::lock_guard<std::mutex> lock(wex_cuda_nr2_mutex);
+        base=model->tables[device].load(std::memory_order_relaxed);
+        if(!base) {
+            if(cudaMalloc((void**)&base,wex_cuda_nr2_table_bytes(buckets))!=cudaSuccess) { (void)cudaGetLastError(); return 1; }
+            WexCudaNr2Tables built;
+            if(cudaMemcpyAsync(base,model->blob,WEX_NR2_MODEL_BYTES,cudaMemcpyHostToDevice,stream)!=cudaSuccess ||
+               wex_cuda_build_nr2_tables(base,buckets,stream,&built)!=cudaSuccess ||
+               cudaStreamSynchronize(stream)!=cudaSuccess) {
+                (void)cudaGetLastError(); cudaStreamSynchronize(stream); cudaFree(base); (void)cudaGetLastError();
+                return 1;
+            }
+            model->tables[device].store(base,std::memory_order_release);
         }
-        model->tables[device]=base;
     }
-    wex_cuda_nr2_table_view(model->tables[device],buckets,tables);
+    wex_cuda_nr2_table_view(base,buckets,tables);
     return 0;
 }
 
 static int wex_cuda_nr2_registered(uint32_t id) {
-    std::lock_guard<std::mutex> lock(wex_cuda_nr2_mutex);
     return wex_cuda_nr2_find(id)!=nullptr;
 }
 
@@ -228,12 +232,15 @@ WEX_CUDA_EXPORT int wex_cuda_register_model(const unsigned char *blob,size_t byt
     std::lock_guard<std::mutex> lock(wex_cuda_nr2_mutex);
     if(WexCudaNr2Model *known=wex_cuda_nr2_find(probe.id))
         return std::memcmp(known->blob,blob,WEX_NR2_MODEL_BYTES) ? -1 : 0;
-    if(wex_cuda_nr2_count>=WEX_CUDA_NR2_MAX_MODELS) return 1;
+    const int idx=wex_cuda_nr2_count.load(std::memory_order_relaxed);
+    if(idx>=WEX_CUDA_NR2_MAX_MODELS) return 1;
     WexCudaNr2Model *model=new(std::nothrow) WexCudaNr2Model();
     if(!model) return 1;
     model->id=probe.id;
     std::memcpy(model->blob,blob,WEX_NR2_MODEL_BYTES);
-    wex_cuda_nr2_models[wex_cuda_nr2_count++]=model;
+    for(int d=0;d<WEX_CUDA_NR2_MAX_DEVICES;d++) model->tables[d].store(nullptr,std::memory_order_relaxed);
+    wex_cuda_nr2_models[idx]=model;
+    wex_cuda_nr2_count.store(idx+1,std::memory_order_release);
     return 0;
 }
 

@@ -13,17 +13,21 @@
 #endif
 #include <windows.h>
 typedef SRWLOCK wex_lock_t;
-static inline void wex_lock_init(wex_lock_t *l)    { InitializeSRWLock(l); }
-static inline void wex_lock_destroy(wex_lock_t *l) { (void)l; }
-static inline void wex_lock_acquire(wex_lock_t *l) { AcquireSRWLockExclusive(l); }
-static inline void wex_lock_release(wex_lock_t *l) { ReleaseSRWLockExclusive(l); }
+static inline void wex_lock_init(wex_lock_t *l)            { InitializeSRWLock(l); }
+static inline void wex_lock_destroy(wex_lock_t *l)         { (void)l; }
+static inline void wex_lock_acquire(wex_lock_t *l)         { AcquireSRWLockExclusive(l); }
+static inline void wex_lock_release(wex_lock_t *l)         { ReleaseSRWLockExclusive(l); }
+static inline void wex_lock_acquire_shared(wex_lock_t *l)  { AcquireSRWLockShared(l); }
+static inline void wex_lock_release_shared(wex_lock_t *l)  { ReleaseSRWLockShared(l); }
 #else
 #include <pthread.h>
 typedef pthread_mutex_t wex_lock_t;
-static inline void wex_lock_init(wex_lock_t *l)    { pthread_mutex_init(l, NULL); }
-static inline void wex_lock_destroy(wex_lock_t *l) { pthread_mutex_destroy(l); }
-static inline void wex_lock_acquire(wex_lock_t *l) { pthread_mutex_lock(l); }
-static inline void wex_lock_release(wex_lock_t *l) { pthread_mutex_unlock(l); }
+static inline void wex_lock_init(wex_lock_t *l)            { pthread_mutex_init(l, NULL); }
+static inline void wex_lock_destroy(wex_lock_t *l)         { pthread_mutex_destroy(l); }
+static inline void wex_lock_acquire(wex_lock_t *l)         { pthread_mutex_lock(l); }
+static inline void wex_lock_release(wex_lock_t *l)         { pthread_mutex_unlock(l); }
+static inline void wex_lock_acquire_shared(wex_lock_t *l)  { pthread_mutex_lock(l); }
+static inline void wex_lock_release_shared(wex_lock_t *l)  { pthread_mutex_unlock(l); }
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -321,9 +325,9 @@ int wex_cache_contains(wex_cache_t *c, uint32_t rec_idx) {
     int found;
     if (!c) return 0;
     sh = &c->shards[wex_cache_shard_idx(c, rec_idx)];
-    wex_lock_acquire(&sh->lock);
+    wex_lock_acquire_shared(&sh->lock);
     found = wex_hash_find(sh, rec_idx) != NULL;
-    wex_lock_release(&sh->lock);
+    wex_lock_release_shared(&sh->lock);
     return found;
 }
 
@@ -378,10 +382,20 @@ void wex_cache_release(wex_cache_t *c, wex_cache_handle_t handle) {
     wex_lock_release(&sh->lock);
 }
 
+static void wex_cache_free_list(wex_cache_entry_t *head) {
+    while (head) {
+        wex_cache_entry_t *next = head->hash_next;
+        if (head->data) wex_io_free_aligned(head->data);
+        free(head);
+        head = next;
+    }
+}
+
 int wex_cache_put(wex_cache_t *c, uint32_t rec_idx, const uint8_t *data, size_t len) {
     uint32_t sidx;
     wex_cache_shard_t *sh;
     wex_cache_entry_t *existing;
+    wex_cache_entry_t *to_free = NULL;
     if (!c || !data || !len) return 0;
     if (c->slot_bytes > 0 && len > c->slot_bytes) return 0;
 
@@ -389,38 +403,29 @@ int wex_cache_put(wex_cache_t *c, uint32_t rec_idx, const uint8_t *data, size_t 
     sh = &c->shards[sidx];
     if ((uint64_t)len > sh->cap_bytes) return 0;
 
-    wex_lock_acquire(&sh->lock);
-    existing = wex_hash_find(sh, rec_idx);
-    if (existing) {
-        /* Immutable compressed record already cached (or actively borrowed): touch LRU and return */
-        if (existing->refcount > 0u || existing->len == len) {
-            wex_lru_touch(sh, existing);
-            wex_lock_release(&sh->lock);
-            return 1;
-        }
-        /* Unpinned entry with changed length: remove old and fall through to insert */
-        wex_hash_remove(sh, existing);
-        wex_lru_unlink(sh, existing);
-        wex_a_store64(&sh->used_bytes, sh->used_bytes - (uint64_t)existing->len);
-        wex_a_store64(&sh->entries, sh->entries - 1u);
-        if (c->arena) {
-            existing->len = 0;
-            existing->hash_next = sh->free_list;
-            sh->free_list = existing;
-        } else {
-            wex_io_free_aligned(existing->data);
-            free(existing);
-        }
-    }
-
     if (c->arena) {
-        /* Fixed-slot arena mode */
-        wex_cache_entry_t *slot = sh->free_list;
-        if (slot) {
+        /* Fixed-slot arena mode: acquire/evict slot under lock, copy payload OUTSIDE lock,
+         * then re-acquire lock to publish (reduces lock hold time from ms to ~20 ns). */
+        wex_cache_entry_t *slot = NULL;
+        wex_lock_acquire(&sh->lock);
+        existing = wex_hash_find(sh, rec_idx);
+        if (existing) {
+            if (existing->refcount > 0u || existing->len == len) {
+                wex_lru_touch(sh, existing);
+                wex_lock_release(&sh->lock);
+                return 1;
+            }
+            /* Unpinned entry with changed length: detach and reuse its own slot */
+            wex_hash_remove(sh, existing);
+            wex_lru_unlink(sh, existing);
+            wex_a_store64(&sh->used_bytes, sh->used_bytes - (uint64_t)existing->len);
+            wex_a_store64(&sh->entries, sh->entries - 1u);
+            slot = existing;
+        } else if (sh->free_list) {
+            slot = sh->free_list;
             sh->free_list = slot->hash_next;
             slot->hash_next = NULL;
         } else {
-            /* Evict oldest unpinned entry from LRU tail */
             wex_cache_entry_t *vic = sh->lru_tail;
             while (vic && vic->refcount > 0u) vic = vic->lru_prev;
             if (!vic) {
@@ -433,10 +438,28 @@ int wex_cache_put(wex_cache_t *c, uint32_t rec_idx, const uint8_t *data, size_t 
             wex_a_store64(&sh->entries, sh->entries - 1u);
             slot = vic;
         }
+        wex_lock_release(&sh->lock);
+
+        /* Payload copy completely outside shard lock */
+        memcpy(slot->data, data, len);
         slot->key = rec_idx;
         slot->refcount = 0;
         slot->len = len;
-        memcpy(slot->data, data, len);
+        slot->hash_next = NULL;
+        slot->lru_prev = NULL;
+        slot->lru_next = NULL;
+
+        wex_lock_acquire(&sh->lock);
+        existing = wex_hash_find(sh, rec_idx);
+        if (existing) {
+            /* Concurrent insert raced and won: return detached slot to free list */
+            wex_lru_touch(sh, existing);
+            slot->len = 0;
+            slot->hash_next = sh->free_list;
+            sh->free_list = slot;
+            wex_lock_release(&sh->lock);
+            return 1;
+        }
         wex_hash_insert(sh, slot);
         wex_lru_push_front(sh, slot);
         wex_a_store64(&sh->used_bytes, sh->used_bytes + (uint64_t)len);
@@ -444,66 +467,116 @@ int wex_cache_put(wex_cache_t *c, uint32_t rec_idx, const uint8_t *data, size_t 
         wex_lock_release(&sh->lock);
         return 1;
     } else {
-        /* Dynamic byte-budgeted mode */
-        wex_cache_entry_t *reuse = NULL;
-        wex_cache_entry_t *e;
+        /* Dynamic byte-budgeted mode: allocate & copy outside lock, defer frees outside lock. */
+        wex_cache_entry_t *e = NULL;
         size_t aligned_len = wex_cache_align_up(len);
+
+        wex_lock_acquire(&sh->lock);
+        existing = wex_hash_find(sh, rec_idx);
+        if (existing) {
+            if (existing->refcount > 0u || existing->len == len) {
+                wex_lru_touch(sh, existing);
+                wex_lock_release(&sh->lock);
+                return 1;
+            }
+            wex_hash_remove(sh, existing);
+            wex_lru_unlink(sh, existing);
+            wex_a_store64(&sh->used_bytes, sh->used_bytes - (uint64_t)existing->len);
+            wex_a_store64(&sh->entries, sh->entries - 1u);
+            if (existing->cap >= aligned_len &&
+                existing->cap <= aligned_len + (aligned_len >> 1) + 262144u) {
+                e = existing;
+            } else {
+                existing->hash_next = to_free;
+                to_free = existing;
+            }
+        }
         if (sh->pinned_bytes + (uint64_t)len > sh->cap_bytes) {
             wex_lock_release(&sh->lock);
+            if (e) { e->hash_next = to_free; to_free = e; }
+            wex_cache_free_list(to_free);
             return 0;
         }
-        while (sh->used_bytes + (uint64_t)len > sh->cap_bytes) {
+        if (!e && sh->used_bytes + (uint64_t)len > sh->cap_bytes) {
+            /* Opportunistically grab a matching-size victim buffer for reuse */
             wex_cache_entry_t *vic = sh->lru_tail;
             while (vic && vic->refcount > 0u) vic = vic->lru_prev;
-            if (!vic) {
-                if (reuse) {
-                    wex_io_free_aligned(reuse->data);
-                    free(reuse);
-                }
-                wex_lock_release(&sh->lock);
-                return 0;
-            }
-            wex_hash_remove(sh, vic);
-            wex_lru_unlink(sh, vic);
-            wex_a_store64(&sh->used_bytes, sh->used_bytes - (uint64_t)vic->len);
-            wex_a_store64(&sh->entries, sh->entries - 1u);
-            if (!reuse && vic->cap >= aligned_len &&
+            if (vic && vic->cap >= aligned_len &&
                 vic->cap <= aligned_len + (aligned_len >> 1) + 262144u) {
-                reuse = vic;
-            } else {
-                wex_io_free_aligned(vic->data);
-                free(vic);
+                wex_hash_remove(sh, vic);
+                wex_lru_unlink(sh, vic);
+                wex_a_store64(&sh->used_bytes, sh->used_bytes - (uint64_t)vic->len);
+                wex_a_store64(&sh->entries, sh->entries - 1u);
+                e = vic;
             }
         }
-        if (reuse) {
-            e = reuse;
-        } else {
+        wex_lock_release(&sh->lock);
+
+        if (to_free) {
+            wex_cache_free_list(to_free);
+            to_free = NULL;
+        }
+
+        if (!e) {
             e = (wex_cache_entry_t *)calloc(1, sizeof(*e));
-            if (!e) {
-                wex_lock_release(&sh->lock);
-                return 0;
-            }
+            if (!e) return 0;
             e->data = (uint8_t *)wex_io_alloc_aligned(aligned_len);
             if (!e->data) {
                 free(e);
-                wex_lock_release(&sh->lock);
                 return 0;
             }
             e->cap = aligned_len;
         }
+
+        /* Payload copy completely outside shard lock */
+        memcpy(e->data, data, len);
         e->key = rec_idx;
         e->refcount = 0;
         e->len = len;
         e->hash_next = NULL;
         e->lru_prev = NULL;
         e->lru_next = NULL;
-        memcpy(e->data, data, len);
+
+        wex_lock_acquire(&sh->lock);
+        existing = wex_hash_find(sh, rec_idx);
+        if (existing) {
+            wex_lru_touch(sh, existing);
+            wex_lock_release(&sh->lock);
+            wex_io_free_aligned(e->data);
+            free(e);
+            return 1;
+        }
+        if (sh->pinned_bytes + (uint64_t)len > sh->cap_bytes) {
+            wex_lock_release(&sh->lock);
+            wex_io_free_aligned(e->data);
+            free(e);
+            return 0;
+        }
+        while (sh->used_bytes + (uint64_t)len > sh->cap_bytes) {
+            wex_cache_entry_t *vic = sh->lru_tail;
+            while (vic && vic->refcount > 0u) vic = vic->lru_prev;
+            if (!vic) {
+                wex_lock_release(&sh->lock);
+                wex_io_free_aligned(e->data);
+                free(e);
+                wex_cache_free_list(to_free);
+                return 0;
+            }
+            wex_hash_remove(sh, vic);
+            wex_lru_unlink(sh, vic);
+            wex_a_store64(&sh->used_bytes, sh->used_bytes - (uint64_t)vic->len);
+            wex_a_store64(&sh->entries, sh->entries - 1u);
+            vic->hash_next = to_free;
+            to_free = vic;
+        }
         wex_hash_insert(sh, e);
         wex_lru_push_front(sh, e);
         wex_a_store64(&sh->used_bytes, sh->used_bytes + (uint64_t)len);
         wex_a_store64(&sh->entries, sh->entries + 1u);
         wex_hash_maybe_grow(sh);
         wex_lock_release(&sh->lock);
+
+        if (to_free) wex_cache_free_list(to_free);
         return 1;
     }
 }

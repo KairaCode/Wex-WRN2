@@ -1467,12 +1467,74 @@ def test_restamp():
           f'were; on the other {len(rows) - len(pairs)} vectors the legacy flag changes no verdict and the tool writes nothing')
 
 
+def test_convert_fp8_int4():
+    """wex4_convert: --experts fp8 [--experts-only], --experts int4, --extra and check."""
+    src = os.path.join(WORK, 'fp8_int4_src')
+    os.makedirs(src, exist_ok=True)
+    # FP8 routed expert split across two shards (gate/up in shard 1, down + trunk in shard 2)
+    s1 = os.path.join(src, 'fp8_01.safetensors')
+    s2 = os.path.join(src, 'fp8_02.safetensors')
+    st_write(s1, [
+        ('model.language_model.layers.0.mlp.experts.0.gate_proj.weight', 'F8_E4M3', (8, 16), skewed(128)),
+        ('model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv', 'F32', (1, 1), struct.pack('<f', 1.25)),
+        ('model.language_model.layers.0.mlp.experts.0.up_proj.weight', 'F8_E4M3', (8, 16), skewed(128)),
+        ('model.language_model.layers.0.mlp.experts.0.up_proj.weight_scale_inv', 'F32', (1, 1), struct.pack('<f', 0.75)),
+    ])
+    st_write(s2, [
+        ('model.language_model.layers.0.mlp.experts.0.down_proj.weight', 'F8_E4M3', (16, 8), skewed(128)),
+        ('model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale_inv', 'F32', (1, 1), struct.pack('<f', 0.5)),
+        ('model.language_model.norm.weight', 'BF16', (16,), bf16(16)),
+    ])
+    extra = os.path.join(src, 'sidecar.index.json')
+    open(extra, 'w', encoding='utf-8').write('{"version":1,"kind":"test"}\n')
+    out_fp8 = os.path.join(WORK, 'fp8_full.wex4')
+    rep = {}
+    conv.pack(out_fp8, [s1, s2], C, experts='fp8', report=rep, extras=[extra])
+    assert rep['expert_records'] == 1
+    cnt, tot = conv.check(out_fp8, [s1, s2], C)
+    assert cnt == 7 and tot > 0
+    back_fp8 = os.path.join(WORK, 'fp8_back')
+    res = conv.unpack(out_fp8, back_fp8, C)
+    assert len(res) == 3 and all(ok for _, ok in res)
+    for p in (s1, s2, extra):
+        assert open(p, 'rb').read() == open(os.path.join(back_fp8, os.path.basename(p)), 'rb').read()
+    # --experts-only keeps only the 6 expert tensors (1 RAW record, not EXPERT-flagged)
+    out_eo = os.path.join(WORK, 'fp8_only.wex4')
+    conv.pack(out_eo, [s1, s2], C, experts='fp8', report=rep, experts_only=True)
+    with open(out_eo, 'rb') as f:
+        rd = wex4.Reader(f)
+        assert len(rd.records) == 1 and rd.records[0][4] == 0 and len(rd.tensors) == 6
+    cnt_eo, _ = conv.check(out_eo, [s1, s2], C)
+    assert cnt_eo == 6
+    # int4-g64 sidecar (6 contiguous tensors in one file)
+    s_i4 = os.path.join(src, 'int4_sidecar.safetensors')
+    st_write(s_i4, [
+        ('layers.0.mlp.experts.0.gate_proj.weight', 'U8', (8, 32), skewed(256)),
+        ('layers.0.mlp.experts.0.up_proj.weight', 'U8', (8, 32), skewed(256)),
+        ('layers.0.mlp.experts.0.down_proj.weight', 'U8', (16, 16), skewed(256)),
+        ('layers.0.mlp.experts.0.gate_proj.weight.qs', 'F32', (8, 1), struct.pack('<8f', *range(8))),
+        ('layers.0.mlp.experts.0.up_proj.weight.qs', 'F32', (8, 1), struct.pack('<8f', *range(8))),
+        ('layers.0.mlp.experts.0.down_proj.weight.qs', 'F32', (16, 1), struct.pack('<16f', *range(16))),
+    ])
+    out_i4 = os.path.join(WORK, 'int4_full.wex4')
+    conv.pack(out_i4, [s_i4], C, experts='int4', report=rep, extras=[extra])
+    assert rep['expert_records'] == 1
+    assert conv.check(out_i4, [s_i4], C)[0] == 6
+    back_i4 = os.path.join(WORK, 'int4_back')
+    res_i4 = conv.unpack(out_i4, back_i4, C)
+    assert len(res_i4) == 2 and all(ok for _, ok in res_i4)
+    for p in (s_i4, extra):
+        assert open(p, 'rb').read() == open(os.path.join(back_i4, os.path.basename(p)), 'rb').read()
+    print('wex4_convert fp8/int4/extra/check: round trip and byte checks OK')
+
+
 def main():
     load_wex1_slabs()
     test_sha()
     test_bp()
     generic = test_container()
     test_safetensors()
+    test_convert_fp8_int4()
     tiny = test_experts()
     upgraded = test_upgrade()
     test_wnr3_exact()

@@ -1,6 +1,6 @@
 # wnr4/
 
-**WNR4 (codec 8, blob kind 3):** a lossless GPU-parallel record codec (32 rANS lanes per tile decoded by one warp) for MXFP4 (**MX**, kind 0), NVFP4 (**NV**, kind 1), GGUF Q2_0/IQ4_NL slices (**GG**, kind 2), and int4-g64 (**I4**, kind 3) routed-expert records: C99 CPU reference codecs, CUDA decoders, ctypes tool APIs, CUDA helper DLL (ABI 6), and CPU/GPU tests. Specification: [docs/WNR4-SPEC.md](../docs/WNR4-SPEC.md) and [docs/WEX4-SPEC.md](../docs/WEX4-SPEC.md) section 7.3. Whole-model WEX4+WNR4 containers have been built for DeepSeek V4.1 REAP-192 (MX, 122.87 GB, 0.851), Qwen3.8 MXFP4 (MX, 56.85 GB, 0.886), Qwen3.8 INT4-g64 (I4: `G=4` production 53.96 GB, 0.7935; `G=32` archive 53.29 GB, 0.7836; both verified byte-exact), and Qwen3.8 UD-IQ1_M (GG, 33.38 GB, 0.957, verified byte-exact). Engine-side CPU/CUDA decode is integrated in the maintainer's engine tree for kind MX (DeepSeek, helper feature 64) and kind I4 (`qwen38`, helper feature 128, live-verified on RTX 5090); the independent Go (`impl/go-wex4`) and Rust (`impl/rust-wex4`) readers decode kinds GG and I4 (written from the specification). Strict WEX4 4.0 conformance readers `c/wex4.h` (default mode) and `wex4/wex4.py` do not decode codec 8 yet. What runs today: [STATUS.md](../STATUS.md). Measurements: [docs/BENCHMARKS.md](../docs/BENCHMARKS.md), [docs/reports/wnr4-research-20261121.md](../docs/reports/wnr4-research-20261121.md), [research/wnr4-20261121](../research/wnr4-20261121/README.md) (MX, NV), [research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md) (GG), and [research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md) (I4).
+**WNR4 (codec 8, blob kind 3):** a lossless GPU-parallel record codec (32 rANS lanes per tile decoded by one warp) for MXFP4 (**MX**, kind 0), NVFP4 (**NV**, kind 1), GGUF Q2_0/IQ4_NL slices (**GG**, kind 2), and int4-g64 (**I4**, kind 3) routed-expert records: C99 CPU reference codecs, CUDA decoders (v2), ctypes tool APIs, CUDA helper DLL (ABI 6), and CPU/GPU tests. Specification: [docs/WNR4-SPEC.md](../docs/WNR4-SPEC.md) and [docs/WEX4-SPEC.md](../docs/WEX4-SPEC.md) section 7.3. Whole-model WEX4+WNR4 containers have been built for DeepSeek V4.1 REAP-192 (MX, 122.87 GB, 0.851), Qwen3.8 MXFP4 (MX `G=8` 56.85 GB / 0.885, and compliant `required=0x4` `G=32` `pb=5` byte-exact 56.33 GB / 0.8767), Qwen3.8 INT4-g64 (I4: `G=4` production 53.96 GB, 0.7935; `G=32` archive 53.29 GB, 0.7836; both verified byte-exact), and Qwen3.8 UD-IQ1_M (GG, 33.38 GB, 0.957, verified byte-exact). Engine-side CPU/CUDA decode is integrated in the maintainer's engine tree for kind MX (DeepSeek, helper feature 64) and kind I4 (`qwen38`, helper feature 128, live-verified on RTX 5090); the independent Go (`impl/go-wex4`), Rust (`impl/rust-wex4`), C (`c/wex4.h` + `wex4/wex4_tools.c`), and Python (`wex4/wex4.py`) readers all validate and decode all four WNR4 kinds (MX, NV, GG, I4) across all 159 conformance vectors. What runs today: [STATUS.md](../STATUS.md). Measurements: [docs/BENCHMARKS.md](../docs/BENCHMARKS.md), [docs/reports/wnr4-research-20261121.md](../docs/reports/wnr4-research-20261121.md), [research/wnr4-20261121](../research/wnr4-20261121/README.md) (MX, NV), [research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md) (GG), and [research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md) (I4).
 
 | File | What it is |
 |---|---|
@@ -10,7 +10,7 @@
 | `wnr4_cuda.cuh` | CUDA decoder of kinds MX and NV: one warp per tile, one launch per batch, output straight into the caller's device destinations |
 | `wnr4_gg_cuda.cuh` | CUDA decoder of kind GG, bit-exact with the CPU decoder; the verbatim slices are copied from the record's device copy |
 | `wnr4_i4_cuda.cuh` | CUDA decoder of kind I4, bit-exact with the CPU decoder; G <= 64 |
-| `tools/wnr4_tools.c` | ctypes API of `wnr4.h`, used by the research scripts |
+| `tools/wnr4_tools.c` | ctypes API of `wnr4.h`, used by `wex4/wnr4mx.py`, `wex4/test_wnr4mx.py`, and the research scripts |
 | `tools/wnr4_gg_tools.c` | ctypes API of `wnr4_gg.h`, used by `wex4/wnr4gg.py` and its tests |
 | `tools/wnr4_i4_tools.c` | ctypes API of `wnr4_i4.h`, used by `wex4/wnr4i4.py` and its tests |
 | `tools/wnr4_cuda_bridge.cu` | prototype CUDA helper DLL for all four kinds (below) |
@@ -42,10 +42,12 @@ gcc -O3 -march=haswell -fopenmp -static -shared -o wnr4_gg_tools.dll wnr4/tools/
 gcc -O3 -march=haswell -fopenmp -static -shared -o wnr4_i4_tools.dll wnr4/tools/wnr4_i4_tools.c
 ```
 
-The helper and the GPU tests of GG and I4 (CUDA 13, built for `sm_120` and run on an RTX 5090 only). On Windows nvcc needs the MSVC host compiler: [research/wnr4-20261121/nvcc.cmd](../research/wnr4-20261121/nvcc.cmd) runs `vcvars64.bat` first. Always pass `-Xcompiler=/O2,/EHsc` on Windows MSVC hosts so host-side record parsing and C++ containers are optimised alongside device code (plain `nvcc -O3` defaults MSVC to `/Od`).
+The helper and the GPU tests of MX/NV, GG, and I4 (CUDA 12.8/13.4; verified across `sm_61` GTX 1080 Ti, `sm_86` RTX 3070, and `sm_120` RTX 5090). On Windows nvcc needs the MSVC host compiler: [research/wnr4-20261121/nvcc.cmd](../research/wnr4-20261121/nvcc.cmd) runs `vcvars64.bat` first. Always pass `-Xcompiler=/O2,/EHsc` on Windows MSVC hosts so host-side record parsing and C++ containers are optimised alongside device code (plain `nvcc -O3` defaults MSVC to `/Od`).
 
 ```
 nvcc -O3 -std=c++17 -arch=sm_120 -Xcompiler=/O2,/EHsc -shared wnr4/tools/wnr4_cuda_bridge.cu -o wnr4_cuda.dll
+nvcc -O3 -std=c++17 -arch=sm_120 -Xcompiler=/O2,/EHsc wnr4/tests/test_wnr4_gpu.cu -o test_wnr4_gpu
+./test_wnr4_gpu                           # MX/NV correctness + L2-flushed bench; last line: ALL OK
 nvcc -O3 -std=c++17 -arch=sm_120 -Xcompiler=/O2,/EHsc wnr4/tests/test_wnr4_gg_gpu.cu -o test_wnr4_gg_gpu
 python -I wnr4/tests/sample_gg_experts.py PART.gguf SAMPLE_DIR 0,6,12,24,36,47 0-15
 ./test_wnr4_gg_gpu SAMPLE_DIR [G]         # last line on success: all GG checks passed
@@ -90,4 +92,4 @@ Up to 4 batches may be in flight per calling thread and device; a fifth submit b
 
 ## Not in CI
 
-`scripts/check_all.sh`, which CI runs, runs `scripts/build_wnr4_check.sh`, `wex4/test_wnr4gg.py` and `wex4/test_wnr4i4.py`. Nothing that needs a GPU is in CI: the helper, `tests/test_wnr4_gg_gpu.cu`, `tests/test_wnr4_i4_gpu.cu` and the benches of `research/wnr4-20261121/gpu/`; nor is any run on a real model. The CUDA code was built for `sm_120` and run on one RTX 5090 only.
+`scripts/check_all.sh`, which CI runs, runs `scripts/build_wnr4_check.sh`, `wex4/test_wnr4gg.py`, `wex4/test_wnr4i4.py`, and `wex4/test_wnr4mx.py`. Nothing that needs a GPU is in CI: the helper, `tests/test_wnr4_gpu.cu`, `tests/test_wnr4_gg_gpu.cu`, `tests/test_wnr4_i4_gpu.cu`, and the benches of `research/wnr4-20261121/gpu/`; nor is any run on a real model. The MX/NV v2 CUDA decoder has been verified on `sm_61` (GTX 1080 Ti, Pascal fallback), `sm_86` (RTX 3070, Ampere `cp.async`), and `sm_120` (RTX 5090, Blackwell).

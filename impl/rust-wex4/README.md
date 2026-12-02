@@ -100,12 +100,7 @@ or when this reader (or the Go reader) prints no line for a file or ends with an
 than 0, 1 or 3.
 It counts the classes that differ and does not fail on them.
 
-The C and the Python reader do not decode codec 8, so for it (`--wnr4-count`, 2,000 by default) the
-run checks the 23 rows of `impl/go-wex4/testdata/wnr4-MANIFEST.tsv` (verdicts and the RAW sources'
-content digests), and mutated copies of the four valid codec-8 files against the C reader's verdict with
-hashes only: a file it refuses must be refused; a file it opens may be accepted, `undecodable` or refused
-as `WEX4_E_DATA` (a RAW record). With `--go` the Go and this reader must also agree on every codec-8 file,
-the content digest included.
+For the historical differential pass on non-EXPERT GG/I4 codec-8 files (`--wnr4-count`, 2,000 by default), the run checks the 23 rows of `impl/go-wex4/testdata/wnr4-MANIFEST.tsv` (verdicts and the RAW sources' content digests) and mutated copies of the four valid GG/I4 codec-8 files against the C reader's hash-level verdict and against `--go` (where Go and Rust must agree on every verdict and content digest). Since 2026-11-27 the C (`wex4_tools.c`), Python (`wex4/wex4.py`), Go, and Rust readers all decode all four WNR4 kinds (MX, NV, GG, I4) across all 159 conformance rows.
 
 ## Results
 
@@ -145,9 +140,8 @@ the content digest included.
   for checking, not for speed. No time was measured, and no real container was read.
 - It reads; it does not write, convert or upgrade. The `upgrade_of` column of the manifest is not
   checked, and there is no option to compare the root with a pinned one.
-- A record of a codec it does not know, or a codec-8 record that does not decode, makes the file
-  `undecodable` (section 10, rule 6; 7.3), neither accepted nor refused. Kinds 0 and 1 (MX, NV) of WNR4
-  are not decoded: no WEX4 file may hold them.
+- A non-EXPERT record of a codec it does not know, or a non-EXPERT codec-8 record that fails decode, makes the file
+  `undecodable` (section 10, rule 6; 7.3), neither accepted nor refused. All four WNR4 kinds (MX, NV, GG, I4) are decoded since 2026-11-27.
 - The test encoders of `src/testenc.rs` are not canonical: their records show that this encoder and
   this decoder agree, not that they agree with the reference.
 - The reject classes are this reader's choice where the text does not decide (SPEC-NOTES, parts B and

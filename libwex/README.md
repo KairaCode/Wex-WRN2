@@ -24,7 +24,7 @@ make cuda             # optional build/libwex_cuda.{so,dll} via nvcc
 make clean
 ```
 
-Run the full C + I/O + Python CLI/server/MCP verification script:
+Run the full 6-suite verification script (`test_libwex_io`, `test_libwex_c`, `colibri` shim, `ggml-wex` plugin, CLI/HTTP/IPC/MCP, `pywex`/Strata/Hermes):
 
 ```sh
 bash libwex/scripts/test_libwex.sh
@@ -117,7 +117,27 @@ What a tool call can reach is fixed when the server starts, not by the client:
 
 ## Measured Performance (Single NVMe + L2 Compressed RAM)
 
-*Reported by the maintainer; the output of the run is not tracked in this repository, so by rule 5 of [CONTRIBUTING.md](../CONTRIBUTING.md) the figures of this section are not verified here.*
+### Tracked Real-Container A/B (2026-12-02, RTX 5090, `research/libwex-wnr4-20261202`)
+
+Measured on Windows 11 (AMD Ryzen 9 7950X3D, NVIDIA GeForce RTX 5090 `sm_120`, single NVMe `win-overlapped` Direct I/O, persistent SHA-256 worker pool, fine-grained streaming verification, WNR4-MX v2 direct-argument launch). Full Before/After logs: [research/libwex-wnr4-20261202/README.md](../research/libwex-wnr4-20261202/README.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/charts/libwex-l2-dark.png">
+  <img alt="Two-panel chart: libwex single-NVMe cold SHA-256 verify latency (-9% to -21%) and hot pinned-L2 GPU decode throughput (up to 57.15 GB/s on Qwen3.8 and 64.04 GB/s on V4.1 REAP)." src="../assets/charts/libwex-l2-light.png" width="800">
+</picture>
+
+- **`test_libwex_io` single-NVMe (48 MiB, `direct=1`, `qd=6`):** Raw OVERLAPPED **9,401.3 MiB/s** (`+23.7%`), Streaming 2 MiB + SHA-256 **6,414.8 MiB/s** (`+8.8%`).
+- **Qwen3.8-Flash-Next WNR4-MX v2 (`G=32`, 2.29 MiB stored / 2.61 MiB decoded, 24,576 experts):**
+  - Cold NVMe + SHA-256 Verify (`B=1` GPU-Dev): **2.939 ms** (`-20.9%` vs 3.715 ms), **340.3 exp/s**.
+  - Hot pinned L2 -> GPU-Dev: `B=1` **0.185 ms** (**5,397 exp/s**, 14.09 GB/s), `B=64` **2.990 ms** (**21,405 exp/s**, 55.89 GB/s), `B=64` GPU-E8M0 **2.924 ms** (**21,887 exp/s**, **57.15 GB/s**).
+  - Hot pinned L2 -> Host-Scratch: `B=1` **0.260 ms** (**3,842 exp/s**, 10.03 GB/s), `B=64` **6.749 ms** (**9,483 exp/s**, 24.76 GB/s).
+- **DeepSeek V4.1 REAP-192 WNR4-MX (`G=32`, 16.04 MiB stored / 18.80 MiB decoded, 7,680 experts):**
+  - Cold NVMe + SHA-256 Verify (`B=1` GPU-Dev): **17.007 ms** (`-9.1%` vs 18.712 ms).
+  - Hot pinned L2 -> GPU-Dev: `B=1` **0.442 ms** (**2,260 exp/s**, 42.50 GB/s), `B=8` **2.456 ms** (**3,258 exp/s**, 61.24 GB/s), `B=32` **9.710 ms** (**3,296 exp/s**, 61.96 GB/s), `B=16` GPU-E8M0 **4.697 ms** (**3,406 exp/s**, **64.04 GB/s**).
+
+### Earlier Zipfian L2 Sweep (2026-11-27, unlogged)
+
+*Reported by the maintainer prior to the 2026-12-02 tracked log above; the raw output of this Zipfian sweep is not tracked in this repository, so by rule 5 of [CONTRIBUTING.md](../CONTRIBUTING.md) these earlier rows are not independently verified here.*
 
 Measured on Windows (NVIDIA GeForce RTX 5090, single NVMe, `win-overlapped` direct I/O) streaming a real 40-layer x 192-expert WEX4 `WNR4-MX` container (114.43 GiB stored / 134.47 GiB decoded, 17.93 MiB decoded per expert, 4 experts per wave) directly into PyTorch CUDA VRAM (`wex_fetch_device` + in-VRAM E8M0-to-FP32 expansion):
 

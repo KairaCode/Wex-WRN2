@@ -1,0 +1,44 @@
+=== #4a WEX Suffix / Token-Transition Graph Drafter ===
+WexSgSlot size: 32 bytes | orders: 2..8 | probe_len: 8 | max_draft: 64
+Unit tests: ALL PASSED (6/6: edge_cases, exact+incremental, order_fallback, recency, collision+eviction, cycle_guard)
+
+Corpus loaded (4 files): 152843 bytes -> 69920 tokens (2.19 B/tok), arena=8.00 MiB (262144 slots, zero decode malloc)
+Ingestion speed (median of 10, orders 2..8): 7.60 M tok/s (131.7 ns/tok, 9.21 ms for 69920 tok)
+Hot-loop draft latency (200k queries on indexed 4-file corpus):
+  k= 4: 195.3 ns/call ( 48.9 ns/drafted_tok, mean_prop=4.00)
+  k= 8: 397.8 ns/call ( 49.8 ns/drafted_tok, mean_prop=7.99)
+  k=16: 805.3 ns/call ( 50.4 ns/drafted_tok, mean_prop=15.97)
+
+Lossless Speculative Decoding Benchmarks (draft -> exact verify -> commit acc+1 -> ingest):
+  [c/wex4.h (self-context)] total=22528 tok (prompt=5632, eval=16896, 2.33 B/tok)
+    k= 4: steps= 8574 | draft=296.3 ns/step | prop= 3.11 | acc= 0.97 tok/step | tok/fwd= 1.97x | cyc_brk=59 | lossless=EXACT
+    k= 8: steps= 8091 | draft=450.2 ns/step | prop= 6.09 | acc= 1.09 tok/step | tok/fwd= 2.09x | cyc_brk=130 | lossless=EXACT
+    k=16: steps= 7933 | draft=695.6 ns/step | prop=11.94 | acc= 1.13 tok/step | tok/fwd= 2.13x | cyc_brk=315 | lossless=EXACT
+          order hits (k=16): o2=2.9% o3=4.3% o4=5.3% o5=5.8% o6=6.0% o7=6.1% o8=69.6% (evictions=19)
+  [wnr4/wnr4.h (self-context)] total=18408 tok (prompt=4602, eval=13806, 2.01 B/tok)
+    k= 4: steps= 6960 | draft=291.7 ns/step | prop= 3.21 | acc= 0.98 tok/step | tok/fwd= 1.98x | cyc_brk=100 | lossless=EXACT
+    k= 8: steps= 6582 | draft=489.5 ns/step | prop= 6.30 | acc= 1.10 tok/step | tok/fwd= 2.10x | cyc_brk=163 | lossless=EXACT
+    k=16: steps= 6452 | draft=657.4 ns/step | prop=12.36 | acc= 1.14 tok/step | tok/fwd= 2.14x | cyc_brk=309 | lossless=EXACT
+          order hits (k=16): o2=2.9% o3=4.3% o4=5.3% o5=5.7% o6=6.0% o7=6.0% o8=69.7% (evictions=5)
+  [docs/WNR4-SPEC.md (self-context)] total=21758 tok (prompt=5439, eval=16319, 2.09 B/tok)
+    k= 4: steps= 8702 | draft=295.4 ns/step | prop= 2.94 | acc= 0.88 tok/step | tok/fwd= 1.88x | cyc_brk=2 | lossless=EXACT
+    k= 8: steps= 8326 | draft=494.9 ns/step | prop= 5.76 | acc= 0.96 tok/step | tok/fwd= 1.96x | cyc_brk=40 | lossless=EXACT
+    k=16: steps= 8155 | draft=694.8 ns/step | prop=11.34 | acc= 1.00 tok/step | tok/fwd= 2.00x | cyc_brk=152 | lossless=EXACT
+          order hits (k=16): o2=3.6% o3=4.8% o4=5.8% o5=6.0% o6=6.1% o7=6.1% o8=67.7% (evictions=80)
+  [results.json (self-context)] total=7226 tok (prompt=1806, eval=5420, 2.47 B/tok)
+    k= 4: steps= 1854 | draft=214.5 ns/step | prop= 2.77 | acc= 1.92 tok/step | tok/fwd= 2.92x | cyc_brk=0 | lossless=EXACT
+    k= 8: steps= 1579 | draft=310.0 ns/step | prop= 5.11 | acc= 2.43 tok/step | tok/fwd= 3.43x | cyc_brk=0 | lossless=EXACT
+    k=16: steps= 1428 | draft=424.6 ns/step | prop= 8.97 | acc= 2.80 tok/step | tok/fwd= 3.80x | cyc_brk=137 | lossless=EXACT
+          order hits (k=16): o2=2.2% o3=3.1% o4=3.4% o5=4.9% o6=5.1% o7=5.3% o8=75.9% (evictions=0)
+  [wnr4/wnr4.h (workspace-primed: c/wex4.h + WNR4-SPEC.md)] total=18408 tok (prompt=9204, eval=9204, 2.01 B/tok)
+    k= 4: steps= 4281 | draft=318.4 ns/step | prop= 3.48 | acc= 1.15 tok/step | tok/fwd= 2.15x | cyc_brk=51 | lossless=EXACT
+    k= 8: steps= 3986 | draft=546.2 ns/step | prop= 6.86 | acc= 1.31 tok/step | tok/fwd= 2.31x | cyc_brk=83 | lossless=EXACT
+    k=16: steps= 3881 | draft=791.1 ns/step | prop=13.50 | acc= 1.37 tok/step | tok/fwd= 2.37x | cyc_brk=162 | lossless=EXACT
+          order hits (k=16): o2=2.0% o3=3.5% o4=4.8% o5=5.5% o6=5.9% o7=6.6% o8=71.7% (evictions=19866)
+  [wnr4/wnr4.h (refactor/edit: file in workspace)] total=18408 tok (prompt=2301, eval=16107, 2.01 B/tok)
+    k= 4: steps= 3717 | draft=183.6 ns/step | prop= 3.91 | acc= 3.33 tok/step | tok/fwd= 4.33x | cyc_brk=118 | lossless=EXACT
+    k= 8: steps= 2389 | draft=343.6 ns/step | prop= 7.66 | acc= 5.74 tok/step | tok/fwd= 6.74x | cyc_brk=119 | lossless=EXACT
+    k=16: steps= 1607 | draft=732.4 ns/step | prop=14.90 | acc= 9.02 tok/step | tok/fwd=10.02x | cyc_brk=133 | lossless=EXACT
+          order hits (k=16): o2=0.0% o3=0.0% o4=0.0% o5=0.0% o6=0.1% o7=2.5% o8=97.4% (evictions=22164)
+
+ALL OK

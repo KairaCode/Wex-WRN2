@@ -1,6 +1,6 @@
 # Architecture
 
-How the pieces of this repository fit together: which file reads or writes what, the path a record takes from a checkpoint to the GPU, where the trust boundaries are, and which parts are not in this repository. The byte layouts are in the specifications ([WEX4-SPEC](WEX4-SPEC.md), [WNR3-SPEC](WNR3-SPEC.md), [WNR2-REFERENCE](WNR2-REFERENCE.md)); how to wire an engine is in [COLIBRI-INTEGRATION](COLIBRI-INTEGRATION.md). Terms: [GLOSSARY](GLOSSARY.md).
+How the pieces of this repository fit together: which file reads or writes what, the path a record takes from a checkpoint to the GPU, where the trust boundaries are, and which parts are not in this repository. The byte layouts are in the specifications ([WEX4-SPEC](WEX4-SPEC.md), [WNR3-SPEC](WNR3-SPEC.md), [WNR4-SPEC](WNR4-SPEC.md), [WNR2-REFERENCE](WNR2-REFERENCE.md)); how to wire an engine is in [COLIBRI-INTEGRATION](COLIBRI-INTEGRATION.md). Terms: [GLOSSARY](GLOSSARY.md).
 
 ## Components
 
@@ -11,12 +11,12 @@ How the pieces of this repository fit together: which file reads or writes what,
 | CUDA helper | `c/wex_cuda.cuh`, `c/tools/wex_cuda_bridge.cu` -> `kaira_wex_cuda.dll` | GPU decoders. Feature bits: 1 decode into VRAM, 2 host register, 4 WNR2, 8 batched decode into VRAM, 16 WNR3, 32 batched decode into host memory, 256 batched decode into caller scratch buffers in host memory (`wex_cuda_decode_batch_to_host_scratch`, since 2026-11-27); 64 and 128 are reserved here for the engine tree's helper, which uses them for WNR4-MX and WNR4-I4 |
 | Vulkan decoder (prototype, in no engine) | `wex4/research/vulkan-decode/wnr3.comp`, `wnr3_vk.c`; design in [WNR3-VULKAN.md](WNR3-VULKAN.md) | the WNR3 decode as a Vulkan compute shader, compared with the CPU reference on a CPU Vulkan device and on one GPU (an NVIDIA RTX 3070). Records made from real experts were decoded there by the prototype of before its driver fix ([research/real-experts-20261115](../research/real-experts-20261115/README.md)), and by the shader of today every record of the published V4.1 container ([research/vulkan-real-20261116](../research/vulkan-real-20261116/README.md)) |
 | WEX4 reader | `c/wex4.h` | header-only C: header page and index validation (WEX4-SPEC section 6), SHA-256 (with a SHA-NI path), the WBP1 codec, record decode through `wex_format.h` |
-| WEX4 checker | `c/tools/wex4_verify.c` | hashes every blob and record of a WEX4 file against its index, on 8 threads by default, and prints `COLI_WEX_ROOT=<root>`; exit 0 pass, 1 mismatch, 2 not WEX4, 3 out of memory. It opens every WNM2 blob as a model, used or not, and decodes no record |
+| WEX4 checker | `c/tools/wex4_verify.c` | hashes every blob and record of a WEX4 file against its index, on 8 threads by default, and prints `COLI_WEX_ROOT=<root>`; exit 0 pass, 1 mismatch, 2 not WEX4, 3 out of memory. It validates every WNM2 (`kind 1`) and WNM4 (`kind 3`, via `wex4_wnm4_blob_ok()`) model blob, used or not, and decodes no record |
 | Qwen3.8 store | `c/qwen38_wex.h` | the qwen38 engine's reader of WEX1, WNR3 and WEX4 files; included by the engine's `qwen38_core.h`. Its header comment lists its environment variables |
 | Standalone store | `c/expert_store_wex.c`, `c/expert_store_wex.h` | an expert store for WEX1-WEX3 behind colibri's `COLI_EXPERT_STORE` interface; it does not read WEX4 |
 | Writers | `c/tools/repack_v4_wex.py` (DeepSeek V4 / V4.1), `c/tools/repack_q38_mxfp4_wex.py` (Qwen3.8 MXFP4), with `c/tools/wex_neural_rans.py` and `c/tools/wex_palette.py` for codecs 1-3 | safetensors -> WEX1 (or WEX2 / WEX3 with codecs 1-3) |
 | WNR3 builder | `c/tools/build_nr3.py`, `c/tools/wex_nr3_tools.c` -> `wex_nr3_tools.dll` | trains a WNM2 model and writes WNR3 records (`--cz` for canonical zero) into a WEX3 container; checks every record on the CPU |
-| WEX4 reference and converter | `wex4/wex4.py`, `wex4/wex4_convert.py` | an independent Python reader and writer (written apart from `c/wex4.h`, so that the two can be compared), and `upgrade` / `downgrade` / `pack` |
+| WEX4 reference and converters | `wex4/wex4.py`, `wex4/wex4_convert.py`, `wex4/wex4_restamp.py`, `wex4/gguf2wex4.py` | an independent Python reader and writer (written apart from `c/wex4.h`, so that the two can be compared), `upgrade` / `downgrade` / `pack` (`--experts raw|nr3|fp8|int4`, `--extra`) / `unpack` / `check` (against upstream safetensors), pre-bit header restamper (`wex4_restamp.py`), and GGUF -> WEX4 packer (`gguf2wex4.py`) |
 | WEX4 test library | `wex4/wex4_tools.c` -> `wex4_tools.dll` | `c/wex4.h` behind a C ABI for the Python tests, with the fast WNR3 CPU decoder and an in-process fuzzer |
 | WNR4 codecs and CUDA helper | `wnr4/wnr4*.h`, `wnr4/wnr4*_cuda.cuh`, `wnr4/tools/wnr4_cuda_bridge.cu`, `wex4/wnr4mx.py`, `wex4/wnr4gg.py`, `wex4/wnr4i4.py` | WNR4 (codec 8, blob kind 3): 32-lane interleaved rANS tiles for kinds MX (MXFP4), NV (NVFP4), GG (GGUF Q2_0/IQ4_NL), and I4 (int4-g64); CPU reference, CUDA decoders (kernel only on an RTX 5090: up to 347 GB/s for I4 on real records and 323–367 GB/s for MX on synthetic ones in the [rerun of 2026-11-27](../research/wnr4-gpu-rerun-20261127/README.md), 209 GB/s for the first MX kernel on real records; 70–72 GB/s end to end for I4 is the maintainer's report, with no tracked log), ABI-6 helper DLL, and the WEX4 packers/verifiers of kinds MX/NV, GG and I4 |
 | Go reader and writer of WEX4 | `impl/go-wex4/` | a reader, verifier and writer in Go (standard library only) written from the specification pages and not from the two readers above: header page, index, every hash, the content digest, the RAW, WBP1, WNR3, and WNR4 decoders (kinds GG and I4; kinds MX and NV were added on 2026-11-27 together with the reference's own container code), a writer with the WBP1 and WNR3 encoders that takes raw tensor files and a text manifest, and a WNM2 trainer. It gives the verdicts and the content digests of the conformance vectors, writes 9 files of the reference writers again byte for byte, and trains the two WNM2 models in them again byte for byte; no engine uses it |
@@ -75,7 +75,11 @@ read      (with a pinned root, or COLI_WEX_VERIFY=1); optionally on a 4-thread p
              |
 decode    RAW: used as it is.  WNR3: the CUDA helper decodes it straight into VRAM
           (COLI_WEX_GPU_DIRECT=1/2, a layer's misses in one call with V4_WEX_BATCH=1), or the CPU
-          decoder into the RAM slab. Every rANS stream checks its 23-bit hash inside the decoder
+          decoder into the RAM slab; every rANS stream checks its 23-bit hash inside the decoder.
+          WNR4 (codec 8, helper features 64/128): one CUDA warp per 32-lane tile directly into VRAM
+          (or pinned host scratch via bit 256), checking each tile's 32-bit hash inside the decoder.
+          In `libwex/`, a compressed-RAM L2 cache sits between NVMe reads and decode so repeated
+          Zipfian misses serve compressed bytes directly from RAM into the GPU/CPU decoder.
              |
 compute   the expert's MXFP4 weights feed the MoE matmul (GPU or CPU)
 ```

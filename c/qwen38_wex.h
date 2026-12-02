@@ -116,21 +116,62 @@ static int64_t q38_wex_fsize(int fd) {
 static int q38_wex_read(int fd,void *buf,int64_t n,int64_t off) {
     return pread(fd,buf,(size_t)n,(off_t)off)==(ssize_t)n?0:-1;
 }
+#ifdef _WIN32
+typedef struct { HANDLE ev[2]; } Q38WexEvPair;
+static INIT_ONCE q38_wex_ev_once=INIT_ONCE_STATIC_INIT;
+static DWORD q38_wex_ev_fls=FLS_OUT_OF_INDEXES;
+
+static VOID WINAPI q38_wex_ev_free(PVOID data) {
+    Q38WexEvPair *p=(Q38WexEvPair*)data;
+    if(!p)return;
+    if(p->ev[0])CloseHandle(p->ev[0]);
+    if(p->ev[1])CloseHandle(p->ev[1]);
+    free(p);
+}
+static BOOL CALLBACK q38_wex_ev_init(PINIT_ONCE once,PVOID param,PVOID *ctx) {
+    (void)once;(void)param;(void)ctx;
+    q38_wex_ev_fls=FlsAlloc(q38_wex_ev_free);
+    return TRUE;
+}
+/* Per-thread event pair cached in FLS: zero per-read CreateEventA/CloseHandle and
+ * automatically closed on thread exit (no handle leaks across OpenMP thread churn). */
+static Q38WexEvPair *q38_wex_ev_pair(void) {
+    InitOnceExecuteOnce(&q38_wex_ev_once,q38_wex_ev_init,NULL,NULL);
+    if(q38_wex_ev_fls==FLS_OUT_OF_INDEXES)return NULL;
+    Q38WexEvPair *p=(Q38WexEvPair*)FlsGetValue(q38_wex_ev_fls);
+    if(p)return p;
+    p=(Q38WexEvPair*)calloc(1,sizeof(*p));
+    if(!p)return NULL;
+    p->ev[0]=CreateEventA(NULL,TRUE,FALSE,NULL);
+    p->ev[1]=CreateEventA(NULL,TRUE,FALSE,NULL);
+    if(!p->ev[0]||!p->ev[1]||!FlsSetValue(q38_wex_ev_fls,p)){
+        q38_wex_ev_free(p);
+        return NULL;
+    }
+    return p;
+}
+#endif
 /* n bytes at off: the first cut from fd0, the rest from fd1 (a byte-identical mirror), both reads
  * in flight together. 0 on success, else the half that failed first (1: fd0's, 2: fd1's), with
  * errno = EIO and, on Windows, the read's GetLastError in compat_pread_lasterr. */
 static int q38_wex_read2(int fd0,int fd1,uint8_t *buf,int64_t n,int64_t cut,int64_t off) {
 #ifdef _WIN32
-    int fd[2]={fd0,fd1},pending[2]={0,0},bad=0;
+    int fd[2]={fd0,fd1},pending[2]={0,0},bad=0,ephemeral=0;
     int64_t at[2]={off,off+cut},len[2]={cut,n-cut};
     OVERLAPPED ov[2];HANDLE h[2],ev[2]={NULL,NULL};
     DWORD err=0;
+    Q38WexEvPair *pair=q38_wex_ev_pair();
+    if(pair){ev[0]=pair->ev[0];ev[1]=pair->ev[1];}
+    else ephemeral=1;
 #define Q38_READ2_FAIL(i,code) do{if(!bad){bad=(i)+1;err=(code);}}while(0)
     for(int i=0;i<2;i++){
         intptr_t osfh=_get_osfhandle(fd[i]);
-        /* this call's own events, closed below: a thread-local pair would leak per OpenMP thread */
-        ev[i]=CreateEventA(NULL,TRUE,FALSE,NULL);
-        if(!ev[i]){Q38_READ2_FAIL(i,GetLastError());continue;}
+        if(ephemeral){
+            ev[i]=CreateEventA(NULL,TRUE,FALSE,NULL);
+            if(!ev[i]){Q38_READ2_FAIL(i,GetLastError());continue;}
+        }else{
+            ResetEvent(ev[i]);
+        }
         if(osfh==-1||osfh==-2||len[i]>0x7FFFFFFF){Q38_READ2_FAIL(i,ERROR_INVALID_PARAMETER);continue;}
         h[i]=(HANDLE)osfh;
         memset(&ov[i],0,sizeof ov[i]);
@@ -147,7 +188,7 @@ static int q38_wex_read2(int fd0,int fd1,uint8_t *buf,int64_t n,int64_t cut,int6
             if(!GetOverlappedResult(h[i],&ov[i],&rd,TRUE))Q38_READ2_FAIL(i,GetLastError());
             else if(rd!=(DWORD)len[i])Q38_READ2_FAIL(i,ERROR_HANDLE_EOF);
         }
-        if(ev[i])CloseHandle(ev[i]);
+        if(ephemeral&&ev[i])CloseHandle(ev[i]);
     }
 #undef Q38_READ2_FAIL
     if(bad){compat_pread_lasterr=err;errno=EIO;}

@@ -25,11 +25,11 @@ GB = 1e9
 # patrickbdevaney/DeepSeek-V4.1-Flash-1017-REAP192-MXFP4 @ 4ab649b2 (7,680 experts in 40 layers; the 384 MTP experts
 # have other names and are not counted) and amd/Qwen3.8-Flash-Next-Quark-MXFP4 @ b71e28af (24,576 experts).
 V41_ORIGINAL, Q38_ORIGINAL = 144_388_915_200, 64_172_851_200
-# Whole built WEX4 + WNR4 containers (2026-11-21 to 2026-11-26, docs/BENCHMARKS.md):
-# DeepSeek V4.1 REAP-192 WNR4-MX (7,680 records), Qwen3.8 MXFP4 WNR4-MX (24,576 records),
-# Qwen3.8 INT4-g64 WNR4-I4 (24,576 records: G=4 production & G=32 archive, research/wnr4-i4-20261122),
-# and Qwen3.8 UD-IQ1_M WNR4-GG (24,576 records, research/wnr4-gg-20261121).
-V41_WNR4, Q38_WNR4 = 122_872_295_424, 56_847_855_616
+# Whole built WEX4 + WNR4 containers (2026-11-21 to 2026-12-02, docs/BENCHMARKS.md):
+# DeepSeek V4.1 REAP-192 WNR4-MX (7,680 records), Qwen3.8 MXFP4 WNR4-MX G=32 pb=5 required=0x4 (24,576 records,
+# research/libwex-wnr4-20261202), Qwen3.8 INT4-g64 WNR4-I4 (24,576 records: G=4 production & G=32 archive,
+# research/wnr4-i4-20261122), and Qwen3.8 UD-IQ1_M WNR4-GG (24,576 records, research/wnr4-gg-20261121).
+V41_WNR4, Q38_WNR4 = 122_872_295_424, 56_328_056_832
 Q38_I4_RAW, Q38_WNR4_I4_G4, Q38_WNR4_I4_G32 = 67_995_492_352, 53_961_261_056, 53_294_047_232
 Q38_GG_RAW, Q38_WNR4_GG = 34_862_370_816, 33_377_181_696
 
@@ -43,7 +43,7 @@ def chart_sizes(t):
            ('WNR4-MX', V41_WNR4, 'aqua', None)]
     q38 = [('original MXFP4 files', Q38_ORIGINAL, 'muted', 'published safetensors'),
            ('raw WEX4', 64_251_047_936, 'gray', '+78.2 MB index and 4 KiB alignment'),
-           ('WNR3', 56_532_672_512, 'blue', None), ('WNR4-MX', Q38_WNR4, 'aqua', None)]
+           ('WNR3', 56_532_672_512, 'blue', None), ('WNR4-MX (G=32 v2)', Q38_WNR4, 'aqua', None)]
     q38i4 = [('raw int4-g64', Q38_I4_RAW, 'muted', 'uncompressed WEX4 RAW'),
              ('WNR4-I4 (G=4 prod)', Q38_WNR4_I4_G4, 'aqua', '0.794 of original · 0.027 ms GPU'),
              ('WNR4-I4 (G=32 archive)', Q38_WNR4_I4_G32, 'aqua', None)]
@@ -69,7 +69,7 @@ def chart_sizes(t):
     ax4.set_xticklabels([f'{x} GB' for x in range(0, 161, 40)])
     cs.footer(fig, t, 'Original: safetensors expert tensors of patrickbdevaney/DeepSeek-V4.1-Flash-1017-REAP192-MXFP4 @ 4ab649b2\n'
               'and amd/Qwen3.8-Flash-Next-Quark-MXFP4 @ b71e28af (scripts/expert_bytes.py). Containers: docs/BENCHMARKS.md,\n'
-              'research/wnr4-i4-20261122 and research/wnr4-gg-20261121 (whole built WEX4+WNR4 files). GB = 10^9 bytes.', h)
+              'research/libwex-wnr4-20261202, research/wnr4-i4-20261122 and research/wnr4-gg-20261121. GB = 10^9 bytes.', h)
     return fig
 
 
@@ -127,12 +127,13 @@ def chart_codecs(t):
 def chart_wnr4_decode(t):
     # docs/BENCHMARKS.md, "WNR4 record codec: container sizes, ratio and decode speed":
     # RTX 5090 (CUDA 13.4, sm_120), records resident in VRAM, kernel only.
-    # v2 figures are from the tracked rerun of 2026-11-27 (research/wnr4-gpu-rerun-20261127: I4 on real records,
-    # MX/NV on synthetic records drawn from the tracked WNM2 fixture; direct launch at largest batch, and 1-record).
+    # Real Qwen3.8 MX v2 G=32 (366.5 GB/s, 0.085 ms): research/libwex-wnr4-20261202/results.json;
+    # Real I4 v2 & synth V4.1 MX / NV v2: research/wnr4-gpu-rerun-20261127;
     # v1 MX/NV (real records) and WNR3 ref: research/wnr4-20261121; GG (real records): research/wnr4-gg-20261121.
+    q38_v2 = load_libwex_wnr4()['qwen38_wnr4_mx_g32_v2']['gpu_real_64_records']
     peak = [
+        ('WNR4-MX v2 · Qwen3.8 (G=32, real)', q38_v2['kernel_b64_gbs'], 'aqua'),
         ('WNR4-MX v2 · V4.1 (G=32, synth)', 364.8, 'orange'),
-        ('WNR4-MX v2 · Qwen3.8 (G=32, synth)', 356.9, 'orange'),
         ('WNR4-I4 v2 · Qwen3.8 (G=32, real)', 347.0, 'aqua'),
         ('WNR4-I4 v2 · Qwen3.8 (G=4, real)', 339.9, 'aqua'),
         ('WNR4-NV v2 · Qwen3.8 (G=32, synth)', 263.9, 'orange'),
@@ -147,7 +148,7 @@ def chart_wnr4_decode(t):
     fig = cs.figure(t, h)
     cs.header(fig, t, 'WNR4 GPU decode: throughput and single-record latency',
               '32-lane warp-parallel rANS on RTX 5090 (CUDA 13.4, sm_120, kernel only, records in VRAM).\n'
-              'PCIe 5 end-to-end: 61–66 GB/s (MX/NV v2 synth, tracked); 48–60 GB/s (MX v1 real); I4 70–72 GB/s reported, no log.', h)
+              'PCIe 5 end-to-end: 60.9–64.0 GB/s (MX v2 real, tracked); 61–66 GB/s (synth); multi-arch verified sm_61/86/120.', h)
     ax1 = cs.axes(fig, t, [0.305, 0.17, 0.275, 0.56], 'Peak kernel decode (GB/s)')
     cs.hbars(ax1, [r[0] for r in peak], [r[1] for r in peak], [t[r[2]] for r in peak], t, 465,
              lambda v: f'{v:.0f}' if v == int(v) else f'{v:.1f}', height=0.58)
@@ -160,7 +161,7 @@ def chart_wnr4_decode(t):
     ax2.grid(axis='x', color=t['grid'], linewidth=0.5, linestyle=':')
     series = [
         ('I4 v2 (real)', [4, 8, 16, 32, 64], [0.027, 0.046, 0.079, 0.146, 0.290], t['aqua'], 's', '-'),
-        ('MX v2 (synth)', [32, 128], [0.085, 0.316], t['orange'], 'o', '--'),
+        ('MX v2 (real G=32 / synth)', [32, 128], [q38_v2['kernel_b1_ms'], 0.316], t['orange'], 'o', '--'),
         ('NV v2 (synth)', [32, 128], [0.140, 0.517], t['orange'], '^', ':'),
         ('MX v1 (real)', [32, 64, 128, 256], [0.19, 0.37, 0.75, 1.44], t['blue'], 'o', '-'),
         ('NV v1 (real)', [32, 64, 128, 256], [0.25, 0.47, 0.90, 1.79], t['blue'], '^', '--'),
@@ -171,6 +172,9 @@ def chart_wnr4_decode(t):
     ax2.annotate('0.027 ms\n(I4 G=4)', xy=(4, 0.027), xytext=(4.8, 0.46),
                  fontsize=7.5, fontweight='bold', color=t['aqua'],
                  arrowprops={'arrowstyle': '->', 'color': t['aqua'], 'lw': 1.1, 'shrinkA': 2, 'shrinkB': 4})
+    ax2.annotate('0.085 ms\n(MX v2 real)', xy=(32, q38_v2['kernel_b1_ms']), xytext=(68, 0.05),
+                 fontsize=7.0, fontweight='bold', color=t['orange'],
+                 arrowprops={'arrowstyle': '->', 'color': t['orange'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
     ax2.set_xscale('log', base=2)
     ax2.set_xticks([4, 8, 16, 32, 64, 128, 256])
     ax2.set_xticklabels(['4', '8', '16', '32', '64', '128', '256'])
@@ -181,11 +185,11 @@ def chart_wnr4_decode(t):
     ax2.set_xlabel('tile group size G (cells/lane)', fontsize=8, color=t['muted'], labelpad=4)
     ax2.tick_params(axis='y', labelsize=8.2, labelcolor=t['muted'], pad=4)
     leg = ax2.legend(loc='upper left', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
-                     fontsize=7.2, handlelength=1.8, borderpad=0.45)
+                     fontsize=7.0, handlelength=1.8, borderpad=0.45)
     for txt in leg.get_texts():
         txt.set_color(t['ink2'])
-    cs.footer(fig, t, 'Sources: docs/BENCHMARKS.md ("WNR4 record codec"), research/wnr4-gpu-rerun-20261127 (I4 v2 real; MX/NV v2 synth,\n'
-              'orange/dashed), research/wnr4-20261121 (MX/NV v1 real, WNR3 ref), research/wnr4-gg-20261121 (GG real). Kernel only.', h)
+    cs.footer(fig, t, 'Sources: research/libwex-wnr4-20261202 (Qwen3.8 MX v2 real 366.5 GB/s, 0.085 ms), research/wnr4-gpu-rerun-20261127\n'
+              '(I4 v2 real; V4.1 MX / NV v2 synth, orange), research/wnr4-20261121 (v1 real, WNR3), research/wnr4-gg-20261121 (GG).', h)
     return fig
 
 
@@ -260,15 +264,17 @@ def chart_tests(t):
     order = sorted(jobs, key=lambda k: -len(jobs[k]))
     h = 5.4
     fig = cs.figure(t, h)
-    cs.header(fig, t, 'Tested on every change', f'{len(rows)} conformance files that every reader must accept or '
-              f'refuse, and {sum(map(len, jobs.values()))} CI jobs on four platforms for every pull request.', h)
+    cs.header(fig, t, 'Tested on every change', f'{len(rows)} conformance vectors, and up to {sum(map(len, jobs.values()))} CI jobs '
+              'on four platforms (path-filtered on PRs, full on main).', h)
     ax1 = cs.axes(fig, t, [0.235, 0.15, 0.27, 0.64], f'Conformance vectors ({len(rows)})')
     labels = ['accepted'] + [c.replace('WEX4_E_', 'refused: ') for c, _ in classes]
-    cs.hbars(ax1, labels, [accepted] + [n for _, n in classes], [t['aqua']] + [t['blue']] * len(classes), t, 31,
+    vec_max = max(accepted, max(n for _, n in classes))
+    xmax_vec = max(36, int(vec_max * 1.24))
+    cs.hbars(ax1, labels, [accepted] + [n for _, n in classes], [t['aqua']] + [t['blue']] * len(classes), t, xmax_vec,
              lambda v: f'{v:.0f}', height=0.62)
     ax1.tick_params(axis='y', labelsize=8.5)
     ax1.set_xticks([0, 10, 20, 30])
-    ax2 = cs.axes(fig, t, [0.69, 0.47, 0.25, 0.32], 'CI jobs per pull request')
+    ax2 = cs.axes(fig, t, [0.69, 0.47, 0.25, 0.32], 'CI jobs (4 platforms)')
     most = len(jobs[order[0]])
     cs.hbars(ax2, order, [len(jobs[k]) for k in order], [t['blue']] * len(order), t, most * 1.2, lambda v: f'{v:.0f}',
              height=0.58)
@@ -473,11 +479,89 @@ def chart_disk_latency(t):
     return fig
 
 
+def load_libwex_wnr4():
+    """Parse research/libwex-wnr4-20261202/results.json (2026-12-02 tracked A/B)."""
+    path = os.path.join(ROOT, 'research', 'libwex-wnr4-20261202', 'results.json')
+    return json.load(open(path, encoding='utf-8'))
+
+
+def chart_libwex_l2(t):
+    # research/libwex-wnr4-20261202/results.json: libwex Single-NVMe + Pinned L2 -> GPU direct-launch v2 A/B.
+    d = load_libwex_wnr4()
+    q38 = {(r['mode'], r['batch']): r for r in d['libwex_qwen38_g32_v2']}
+    v41 = {(r['mode'], r['batch']): r for r in d['libwex_v41_wnr4_mx']}
+    h = 5.6
+    fig = cs.figure(t, h)
+    cs.header(fig, t, 'libwex: single-NVMe streaming & pinned L2 GPU decode',
+              'Real WNR4-MX containers on RTX 5090 (sm_120, single NVMe, persistent SHA-256 pool, v2 direct launch).\n'
+              'Left: cold single-expert latency with SHA-256 verify ON (-9% to -21%). Right: hot pinned-L2 GPU throughput.', h)
+
+    # Left panel: Cold-NVMe Ver=ON B=1 latency Before vs After (ms)
+    ax1 = cs.axes(fig, t, [0.275, 0.17, 0.285, 0.56], 'Cold NVMe + SHA-256 Verify (B=1, ms)')
+    cold_rows = [
+        ('Qwen3.8 GPU-Dev (Before)', q38[('Cold-NVMe Ver=ON GPU-Dev', 1)]['before_ms'], 'gray'),
+        ('Qwen3.8 GPU-Dev (After)', q38[('Cold-NVMe Ver=ON GPU-Dev', 1)]['after_ms'], 'aqua'),
+        ('Qwen3.8 Host-Scr (Before)', q38[('Cold-NVMe Ver=ON Host-Scr', 1)]['before_ms'], 'gray'),
+        ('Qwen3.8 Host-Scr (After)', q38[('Cold-NVMe Ver=ON Host-Scr', 1)]['after_ms'], 'blue'),
+        ('V4.1 GPU-Dev (Before)', v41[('Cold-NVMe Ver=ON GPU-Dev', 1)]['before_ms'], 'gray'),
+        ('V4.1 GPU-Dev (After)', v41[('Cold-NVMe Ver=ON GPU-Dev', 1)]['after_ms'], 'aqua'),
+        ('V4.1 Host-Scr (Before)', v41[('Cold-NVMe Ver=ON Host-Scr', 1)]['before_ms'], 'gray'),
+        ('V4.1 Host-Scr (After)', v41[('Cold-NVMe Ver=ON Host-Scr', 1)]['after_ms'], 'blue'),
+    ]
+    cs.hbars(ax1, [r[0] for r in cold_rows], [r[1] for r in cold_rows], [t[r[2]] for r in cold_rows], t, 24.5,
+             lambda v: f'{v:.2f} ms', height=0.58)
+    ax1.tick_params(axis='y', labelsize=7.5)
+    ax1.set_xticks([0, 5, 10, 15, 20])
+    ax1.set_xticklabels(['0', '5', '10', '15', '20 ms'])
+
+    # Right panel: Hot Pinned-L2 decoded throughput (GB/s) across batch sizes
+    ax2 = cs.axes(fig, t, [0.64, 0.17, 0.31, 0.56], 'Hot pinned-L2 GPU decode (GB/s)')
+    ax2.grid(axis='y', color=t['grid'], linewidth=0.8)
+    ax2.grid(axis='x', color=t['grid'], linewidth=0.5, linestyle=':')
+    q_bs = [1, 4, 16, 32, 64]
+    v_bs = [1, 8, 32]
+    ax2.plot(v_bs, [v41[('Hot-L2Pin Ver=OFF GPU-Dev', b)]['after_gbs'] for b in v_bs],
+             marker='s', linewidth=2.0, markersize=4.8, color=t['aqua'], label='V4.1 GPU-Dev (After)', zorder=5)
+    ax2.plot(v_bs, [v41[('Hot-L2Pin Ver=OFF GPU-Dev', b)]['before_gbs'] for b in v_bs],
+             marker='s', linestyle='--', linewidth=1.3, markersize=3.8, color=t['gray'], label='V4.1 GPU-Dev (Before)', zorder=3)
+    ax2.plot(q_bs, [q38[('Hot-L2Pin Ver=OFF GPU-Dev', b)]['after_gbs'] for b in q_bs],
+             marker='o', linewidth=2.0, markersize=4.8, color=t['blue'], label='Q3.8 GPU-Dev (After)', zorder=5)
+    ax2.plot(q_bs, [q38[('Hot-L2Pin Ver=OFF GPU-Dev', b)]['before_gbs'] for b in q_bs],
+             marker='o', linestyle='--', linewidth=1.3, markersize=3.8, color=t['muted'], label='Q3.8 GPU-Dev (Before)', zorder=3)
+    ax2.scatter([16], [v41[('Hot-L2Pin Ver=OFF GPU-E8M0', 16)]['after_gbs']], marker='^', s=36,
+                color=t['orange'], zorder=6, label='GPU-E8M0 peak')
+    ax2.scatter([64], [q38[('Hot-L2Pin Ver=OFF GPU-E8M0', 64)]['after_gbs']], marker='^', s=36,
+                color=t['orange'], zorder=6)
+    ax2.annotate('64.0 GB/s\n(V4.1 E8M0)', xy=(16, 64.04), xytext=(2.8, 67.5),
+                 fontsize=7.0, fontweight='bold', color=t['orange'],
+                 arrowprops={'arrowstyle': '->', 'color': t['orange'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
+    ax2.annotate('57.2 GB/s\n(21.9k exp/s)', xy=(64, 57.15), xytext=(15.5, 31.5),
+                 fontsize=7.0, fontweight='bold', color=t['blue'],
+                 arrowprops={'arrowstyle': '->', 'color': t['blue'], 'lw': 1.0, 'shrinkA': 2, 'shrinkB': 4})
+    ax2.set_xscale('log', base=2)
+    ax2.set_xticks([1, 4, 8, 16, 32, 64])
+    ax2.set_xticklabels(['1', '4', '8', '16', '32', '64'])
+    ax2.set_xlim(0.8, 82)
+    ax2.set_ylim(0, 76)
+    ax2.set_yticks([0, 20, 40, 60])
+    ax2.set_yticklabels(['0', '20', '40', '60 GB/s'])
+    ax2.set_xlabel('batch size (experts per fetch)', fontsize=8, color=t['muted'], labelpad=4)
+    ax2.tick_params(axis='y', labelsize=8.0, labelcolor=t['muted'], pad=4)
+    leg = ax2.legend(loc='lower right', frameon=True, facecolor=t['surface'], edgecolor=t['border'],
+                     fontsize=6.7, handlelength=1.6, borderpad=0.38)
+    for txt in leg.get_texts():
+        txt.set_color(t['ink2'])
+    cs.footer(fig, t, 'Source: research/libwex-wnr4-20261202/results.json (2026-12-02, RTX 5090 sm_120, single NVMe, median of 25).\n'
+              'Qwen3.8: 2.29 MiB stored / 2.61 MiB decoded (G=32 v2). V4.1 REAP: 16.04 MiB stored / 18.80 MiB decoded.', h)
+    return fig
+
+
 CHARTS = {
     'sizes': chart_sizes,
     'codecs': chart_codecs,
     'wnr4-decode': chart_wnr4_decode,
     'disk-latency': chart_disk_latency,
+    'libwex-l2': chart_libwex_l2,
     'speed': chart_speed,
     'tests': chart_tests,
 }

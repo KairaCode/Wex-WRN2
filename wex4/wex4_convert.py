@@ -6,6 +6,17 @@
             source file with the same SHA-256 (unless the container is value-exact).
       python -I wex4_convert.py pack OUT.wex4 SRC.safetensors [SRC2 ...] [--dll wex4_tools.dll]
              [--experts raw|nr3 [--names PROFILE] --nr3-dll wex_nr3_tools.dll --model FILE.wnm2 [--cz]] [--part-mib 64]
+             [--experts fp8 [--experts-only]] [--experts int4] [--extra FILE ...]
+            --experts fp8: each Qwen3.8 block-FP8 routed expert (model.[language_model.]layers.L.mlp.experts.E,
+            gate/up/down_proj weight + weight_scale_inv) is one RAW record: the three F8_E4M3 weights back to back,
+            then their three scales. Not EXPERT-flagged (that flag is the MXFP4 slab), no expert grid: a reader
+            finds a record by its tensor names. --experts-only leaves every other tensor out (no source rebuild).
+            --experts int4: each routed expert of an int4-g64 sidecar (layers.L.mlp.experts.E.gate|up|down_proj
+            .weight and .weight.qs, six contiguous tensors) becomes one RAW record, not flagged EXPERT either.
+            --extra FILE: a small UTF-8 file kept verbatim in the metadata (e.g. the sidecar's index.json); unpack
+            writes it back, checked against its SHA-256.
+  check     every tensor of a container byte-compared with the same tensor of the source safetensors.
+      python -I wex4_convert.py check IN.wex4 SRC.safetensors [SRC2 ...] [--dll wex4_tools.dll]
   unpack    WEX4 -> the source safetensors files, each checked against its recorded SHA-256.
       python -I wex4_convert.py unpack IN.wex4 OUT_DIR [--dll wex4_tools.dll]
   upgrade   WEX1 (raw) or WEX3/WNR3 expert container -> WEX4, in place and non-destructive: the records
@@ -103,6 +114,11 @@ def mxfp4_slab(parts):
 
 
 EXPERT_NAME = expert_pattern('deepseek')
+FP8_EXPERT_NAME = re.compile(rb'model\.(?:language_model\.)?layers\.(0|[1-9]\d*)\.mlp\.experts\.(0|[1-9]\d*)\.'
+                             rb'(gate|up|down)_proj\.(weight|weight_scale_inv)\Z')
+FP8_ORDER = [(p, k) for k in (b'weight', b'weight_scale_inv') for p in (b'gate', b'up', b'down')]
+INT4_NAME = re.compile(rb'(?:\A|\.)layers\.(0|[1-9]\d*)\.mlp\.experts\.(0|[1-9]\d*)\.(gate|up|down)_proj\.weight(\.qs)?\Z')
+INT4_PARTS = [(p, q) for q in (False, True) for p in (b'gate', b'up', b'down')]   # the sidecar's record order
 BLOB_LEGACY_PAGE, BLOB_LEGACY_TABLE, BLOB_LEGACY_GAP = 16, 17, 18
 FLOATS = ('F16', 'BF16', 'F32', 'F64')
 
@@ -215,8 +231,11 @@ def expert_entry(scales, weights):
                       *offsets, 0)
 
 
-def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 20, family='deepseek', report=None):
-    """safetensors files -> one WEX4 file. experts: None (tensors as they come), 'raw' or 'nr3' (expert records).
+def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 20, family='deepseek', report=None,
+         experts_only=False, extras=()):
+    """safetensors files -> one WEX4 file. experts: None (tensors as they come), 'raw' or 'nr3' (expert records),
+    'fp8' (Qwen3.8 block-FP8 experts) or 'int4' (int4-g64 sidecar experts), one plain RAW record each, found by
+    name. experts_only: the other tensors are left out. extras: small UTF-8 files kept verbatim in the metadata.
     family: the naming profile that says which tensors are routed experts. An expert with a tensor that is not
     MXFP4 (a float or FP8 layer of a mixed checkpoint) stays ordinary tensors; so does, under a profile whose
     weight is not '.weight', an expert with a plain '.weight' that is not U8 or I8. An expert whose tensors are all
@@ -225,6 +244,7 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
     records, empty, meta_sources, indexed = [], [], [], []
     seen = set()
     expert_groups = {}
+    fp8_groups, typed = {}, {}   # fp8: (layer, expert) -> {part: (Tensor, read)}; fp8/int4: (layer, expert) -> Record
 
     def reader(path, start, begin, end):
         def read():
@@ -238,21 +258,53 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
     need(len({n.casefold() for n in names}) == len(names) and not any(n.endswith(('.', ' ')) for n in names),
          'two sources have the same file name (case ignored), or a name ends in a dot or a space')
     need(family in PROFILES, f'unknown naming profile {family!r}: one of {", ".join(PROFILES)}')
+    need(not experts_only or experts, '--experts-only needs --experts')
     pattern, (_, matrices, weight_suffix) = expert_pattern(family), PROFILES[family][:3]
     for path in sources:   # every header first: the six tensors of one expert may sit in two files
         raw, start, tensors = st_index(path)
-        meta_sources.append({'name': os.path.basename(path), 'bytes': os.path.getsize(path),
-                             'sha256': file_sha256(path), 'header': raw.decode('utf-8')})
+        source = {'name': os.path.basename(path), 'bytes': os.path.getsize(path)}
+        if not experts_only:   # a rebuild needs every tensor; an experts-only file only says where they came from
+            source.update(sha256=file_sha256(path), header=raw.decode('utf-8'))
+        meta_sources.append(source)
         indexed.append((path, start, tensors))
+        int4 = {}   # (layer, expert) -> [(part, spec, begin, end)] of the int4 expert being collected in this file
         for name, dtype, shape, begin, end in tensors:
             need(name not in seen, f'tensor {name!r} appears twice')
             seen.add(name)
-            match = experts and pattern.match(name)
+            match = experts == 'fp8' and FP8_EXPERT_NAME.match(name)
+            if match:
+                fp8_groups.setdefault((int(match[1]), int(match[2])), {})[(match[3], match[4])] = (
+                    wex4.Tensor(name, dtype, shape, end - begin), reader(path, start, begin, end))
+                continue
+            match = experts == 'int4' and INT4_NAME.search(name)
+            if match:
+                key = (int(match[1]), int(match[2]))
+                got = int4.setdefault(key, [])
+                got.append(((match[3], bool(match[4])), wex4.Tensor(name, dtype, shape, end - begin), begin, end))
+                if len(got) == 6:   # data order: the six must be the sidecar's record, back to back
+                    del int4[key]
+                    need(key not in typed, f'L{key[0]} E{key[1]}: int4 expert appears twice')
+                    need([g[0] for g in got] == INT4_PARTS and all(a[3] == b[2] for a, b in zip(got, got[1:])) and
+                         all(s.dtype == wex4.DTYPE_CODE[('U8', 'F32')[q]] and len(s.shape) == 2
+                             for (_, q), s, _, _ in got), f'L{key[0]} E{key[1]}: not one int4-g64 record')
+                    typed[key] = wex4.Record([g[1] for g in got], got[5][3] - got[0][2],
+                                             reader(path, start, got[0][2], got[5][3]))
+                continue
+            match = experts in ('raw', 'nr3') and pattern.match(name)
             if match:
                 key = (int(match[1]), int(match[2]))
                 part = (matrices.index(match[3].decode()), match[4].decode() == weight_suffix)
                 expert_groups.setdefault(key, {})[part] = (wex4.Tensor(name, dtype, shape, end - begin),
                                                            reader(path, start, begin, end))
+        need(not int4, f'{os.path.basename(path)}: incomplete int4 expert(s) {sorted(int4)[:3]}')
+    for (layer, expert), parts in sorted(fp8_groups.items()):
+        need(len(parts) == 6, f'L{layer} E{expert}: incomplete expert')
+        specs, reads = zip(*[parts[k] for k in FP8_ORDER])
+        need(all(s.dtype == wex4.DTYPE_CODE['F8_E4M3'] and len(s.shape) == 2 for s in specs[:3]) and
+             all(wex4.DTYPES[s.dtype] in FLOATS[:3] and len(s.shape) == 2 for s in specs[3:]),
+             f'L{layer} E{expert}: not 2-D F8_E4M3 weights with 2-D float scales')
+        typed[(layer, expert)] = wex4.Record(list(specs), sum(s.nbytes for s in specs),
+                                             lambda reads=reads: b''.join(r() for r in reads))
     def other_form(layer, expert, parts):
         """True when a matrix has no weight tensor under the profile's suffix but has a plain '.weight' that is
         not MXFP4 (an FP8 or float expert of a compressed-tensors export, with its scale as 'weight_scale')."""
@@ -272,8 +324,9 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
         problem = mxfp4_slab(parts)
         need(not problem, f'L{layer} E{expert}: {problem} under naming profile {family!r}')
     in_slab = {spec.name for parts in expert_groups.values() for spec, _ in parts.values()}
+    in_slab.update(spec.name for record in typed.values() for spec in record.tensors)
     if report is not None:
-        report.update(expert_records=len(expert_groups), experts_as_tensors=len(as_tensors))
+        report.update(expert_records=len(expert_groups) + len(typed), experts_as_tensors=len(as_tensors))
     for path, start, tensors in indexed:
         pending = {}   # element width -> (tensors, readers, bytes) of the open small-tensor group
 
@@ -281,7 +334,7 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
             specs, reads, size = pending.pop(width)
             records.append(wex4.Record(specs, size, lambda reads=reads: b''.join(r() for r in reads), ('bp', width, 0)))
         for name, dtype, shape, begin, end in tensors:
-            if name in in_slab:
+            if name in in_slab or experts_only:
                 continue
             spec, read, size = wex4.Tensor(name, dtype, shape, end - begin), reader(path, start, begin, end), end - begin
             if not size:
@@ -325,8 +378,57 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
             flags = wex4.REC_EXPERT | (wex4.REC_VALUE_EXACT if nr3 and nr3.cz else 0)
             records.append(wex4.Record(specs, sum(s.nbytes for s in specs), slab, codec, flags, layer << 16 | expert,
                                        1 if nr3 else 0))
-    meta = json.dumps({'wex4_meta': 1, 'sources': meta_sources}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    return wex4.write(out_path, records, blobs, empty, meta, layers, n_experts, required, wex4.OPT_ST_SOURCES, encoder=clib)
+    records += [typed[key] for key in sorted(typed)]
+    doc = {'wex4_meta': 1, 'sources': meta_sources}
+    if experts_only:
+        doc = {'wex4_meta': 1, 'kind': f'experts-only ({experts})', 'expert_sources': meta_sources}
+    if extras:
+        doc['extras'] = []
+        for path in extras:
+            with open(path, 'rb') as f:
+                data = f.read()
+            try:
+                text = data.decode('utf-8')
+            except UnicodeDecodeError:
+                raise wex4.FormatError(f'{path}: an extra file must be UTF-8') from None
+            doc['extras'].append({'name': os.path.basename(path), 'bytes': len(data), 'sha256': sha256(data).hex(), 'text': text})
+        names = [e['name'] for e in doc['extras']] + [s['name'] for s in meta_sources]
+        need(len({n.casefold() for n in names}) == len(names) and not any(n.endswith(('.', ' ')) for n in names),
+             'two sources or extras have the same file name (case ignored), or a name ends in a dot or a space')
+    meta = json.dumps(doc, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return wex4.write(out_path, records, blobs, empty, meta, layers, n_experts, required,
+                      0 if experts_only else wex4.OPT_ST_SOURCES, encoder=clib)
+
+
+def check(in_path, sources, clib=None):
+    """Every tensor of the container against the same-named tensor of the sources, byte for byte (each record's
+    SHA-256 is checked as it is read). Returns (tensors, bytes) compared."""
+    where = {}
+    for path in sources:
+        _, start, tensors = st_index(path)
+        for name, dtype, shape, begin, end in tensors:
+            where[name] = (path, start + begin, end - begin, wex4.DTYPE_CODE.get(dtype, 0), shape)
+    count = total = 0
+    handles = {}
+    try:
+        with open(in_path, 'rb') as f:
+            rd = wex4.Reader(f, clib)
+            for r in range(len(rd.records)):
+                data = rd.record(r)
+                first, n = rd.records[r][7], rd.records[r][8]
+                for name, dtype, _, shape, _, parts, offset, nbytes in rd.tensors[first:first + n]:
+                    need(parts == 1, f'{name!r}: split tensors are not compared here')
+                    need(name in where, f'{name!r} is in no source file')
+                    path, at, size, sdtype, sshape = where[name]
+                    need((size, sdtype, sshape) == (nbytes, dtype, tuple(shape)), f'{name!r}: dtype, shape or size differ')
+                    src = handles.get(path) or handles.setdefault(path, open(path, 'rb'))
+                    src.seek(at)
+                    need(src.read(size) == data[offset:offset + nbytes], f'{name!r}: bytes differ from {path}')
+                    count, total = count + 1, total + nbytes
+    finally:
+        for h in handles.values():
+            h.close()
+    return count, total
 
 
 def _header_tensors(path, rd):
@@ -349,13 +451,14 @@ def unpack(in_path, out_dir, clib=None):
         try:
             doc = json.loads(rd.meta.decode('utf-8'), object_pairs_hook=_unique)
             sources = [(s['name'], s['header'], s['sha256']) for s in doc['sources']]
-            need(all(type(x) is str for s in sources for x in s), 'metadata: source fields')
-        except (ValueError, RecursionError, KeyError, TypeError) as error:
+            extras = [(e['name'], e['text'], e['sha256']) for e in doc.get('extras', [])]
+            need(all(type(x) is str for s in sources + extras for x in s), 'metadata: source fields')
+        except (ValueError, RecursionError, KeyError, TypeError, AttributeError) as error:
             raise wex4.FormatError(f'metadata: {error!r}') from None
         # the same rules on every platform: on Windows 'm.st', 'M.st', 'm.st.' and 'm.st ' are one file (on macOS by default, the first two)
-        names = [n.casefold() for n, _, _ in sources]
+        names = [n.casefold() for n, _, _ in sources + extras]
         need(len(set(names)) == len(names) and all(n and n == os.path.basename(n) and not n.endswith(('.', ' ')) and
-                                                   os.path.normcase(os.path.abspath(os.path.join(out_dir, n))) != os.path.normcase(os.path.abspath(in_path)) for n, _, _ in sources),
+                                                   os.path.normcase(os.path.abspath(os.path.join(out_dir, n))) != os.path.normcase(os.path.abspath(in_path)) for n, _, _ in sources + extras),
              'metadata: source file name (unsafe, repeated or the container itself)')
         cache = {}
 
@@ -392,6 +495,16 @@ def unpack(in_path, out_dir, clib=None):
                 raise
             os.replace(tmp, os.path.join(out_dir, name))
             results.append((name, ok))
+        for name, text, recorded in extras:
+            try:
+                data = text.encode('utf-8')
+            except UnicodeEncodeError:
+                raise wex4.FormatError('metadata: extra file text') from None
+            need(sha256(data).hex() == recorded, f'{name}: the extra file does not match its SHA-256')
+            with open(os.path.join(out_dir, name + '.partial'), 'wb') as out:
+                out.write(data)
+            os.replace(os.path.join(out_dir, name + '.partial'), os.path.join(out_dir, name))
+            results.append((name, True))
     return results
 
 
@@ -578,22 +691,29 @@ def main(argv):
         print(__doc__)
         return 2
     clib = wex4.CLib(option('--dll')) if '--dll' in argv else None
-    values = {argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith('--') and a != '--cz'}
+    values = {argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith('--') and a not in ('--cz', '--experts-only')}
     positional = [a for a in argv[2:] if not a.startswith('--') and a not in values]
     if argv[1] == 'pack':
         mode = option('--experts')
-        need(mode in (None, 'raw', 'nr3'), '--experts takes raw or nr3')
+        need(mode in (None, 'raw', 'nr3', 'fp8', 'int4'), '--experts takes raw, nr3, fp8 or int4')
         nr3 = Nr3(option('--nr3-dll'), option('--model'), '--cz' in argv) if mode == 'nr3' else None
-        need(mode or '--names' not in argv, 'pack: --names needs --experts raw or nr3')
+        need(mode in ('raw', 'nr3') or '--names' not in argv, 'pack: --names needs --experts raw or nr3')
         report, family = {}, option('--names', 'deepseek')
-        root = pack(positional[0], positional[1:], clib, mode, nr3, int(option('--part-mib', '64')) << 20, family, report)
-        if mode:
+        extras = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == '--extra']
+        root = pack(positional[0], positional[1:], clib, mode, nr3, int(option('--part-mib', '64')) << 20, family, report,
+                    '--experts-only' in argv, extras)
+        if mode in ('fp8', 'int4'):
+            print(f'{report["expert_records"]} {mode} expert records')
+        elif mode:
             print(f'{report["expert_records"]} expert records; {report["experts_as_tensors"]} experts kept as ordinary '
                   f'tensors (float or FP8, not MXFP4)')
             if not report['expert_records']:
                 print(f'warning: --experts made no expert record: no MXFP4 expert has the names of profile {family!r} '
                       f'(--names; one of {", ".join(PROFILES)})', file=sys.stderr)
         print('root', root.hex())
+    elif argv[1] == 'check':
+        count, total = check(positional[0], positional[1:], clib)
+        print(f'{count} tensors, {total:,} B: identical to the sources')
     elif argv[1] == 'unpack':
         for name, ok in unpack(positional[0], positional[1], clib):
             print(name, 'sha256 identical' if ok else 'DIFFERS (value-exact container)')
