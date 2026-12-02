@@ -25,12 +25,12 @@ Rows and paragraphs up to 2026-11-11 are the old README's, regrouped; a correcti
 
 ## DeepSeek V4.1 REAP-192: container sizes
 
-| V4.1 REAP-192, RTX 5090 | REAP safetensors (original) | WEX1 | WNR2 | **WNR3-CZ** |
-|---|---|---|---|---|
-| routed experts (7,680) | 151,608,360,960 B (141.2 GiB) of the 162,750,843,576 B checkpoint | 144,389,472,256 B | 129,905,360,896 B | **123,306,192,896 B (114.8 GiB)** |
-| size vs the safetensors experts | 1.000 | 0.952 | 0.857 | **0.813** (0.854 of WEX1, 0.949 of WNR2) |
-| wrong single-bit flips accepted (random, whole real record, CPU) | no integrity check | no integrity check (raw) | 1.8-1.9% | 0 / 3,000 |
-| on disk now | U: (the engine still reads dense weights, attention and head from it) | deleted | deleted | inside WEX4 on U: + C: mirror (WNR3 sha256 before the upgrade 490e8208...) |
+| V4.1 REAP-192, RTX 5090 | REAP safetensors (original) | WEX1 | WNR2 | **WNR3-CZ** | **WNR4-MX** |
+|---|---|---|---|---|---|
+| routed experts (7,680) | 151,608,360,960 B (141.2 GiB) of the 162,750,843,576 B checkpoint | 144,389,472,256 B | 129,905,360,896 B | **123,306,192,896 B (114.8 GiB)** | **122,872,295,424 B (114.4 GiB)** |
+| size vs the safetensors experts | 1.000 | 0.952 | 0.857 | **0.813** (0.854 of WEX1, 0.949 of WNR2) | **0.810** (**0.851** of WEX1) |
+| wrong single-bit flips accepted (random, whole real record, CPU) | no integrity check | no integrity check (raw) | 1.8-1.9% | 0 / 3,000 | 32-bit per-tile hash + SHA-256 |
+| on disk now | U: (the engine still reads dense weights, attention and head from it) | deleted | deleted | inside WEX4 on U: + C: mirror (WNR3 sha256 before the upgrade 490e8208...) | WEX4 container on NVMe (details below) |
 
 Note added 2026-11-12: the safetensors column counts 8,064 experts and the three container columns 7,680. The difference, 151,608,360,960 - 7,680 x 18,800,640 = 7,219,445,760 B, is 384 records of 18,800,640 B: the 384 MTP experts, which are not in the containers ([docs/WEX4-SPEC.md](WEX4-SPEC.md), section 12.3). Against the same 7,680 records WNR3-CZ is 0.854 of raw.
 
@@ -306,16 +306,17 @@ The same `bench/wex_io.py` and container on macOS, through the calls macOS has: 
 
 All 11 paths read records whose SHA-256 matched the index. On these virtual machines `F_NOCACHE` on 1 thread was 2.56x to 3.53x the page-cache `pread` and faster than it in 31 of the 33 rounds of the three runs; page-cache threads gained 1.16x to 1.60x (4 and 8 threads); `F_RDAHEAD` off and `F_RDADVISE` gave 0.90x to 1.16x, faster than row 1 in about half of the rounds. The ranges are wide and overlap, and "cold" is the cache of the virtual machine only: the first pass of a round, the only one whose records no earlier pass of the round had read, was one of the two slowest of its row in 30 of the 33 rounds, on every kind of row, and `F_NOCACHE` on 1 thread took 2.3 ms per 13.4 MB record (median), close to the 1.7 ms of the warm page cache. A cache below the virtual machine, most likely the host's, served part of the reads; that is an interpretation, the host cannot be seen from inside. An earlier set of three runs with 5 rounds, where the rotation put the slow first places of a round on page-cache rows only, is kept in the research folder and not used here. The store was not changed. **Not measured:** a Mac outside a virtual machine (its SSD), an Intel Mac, an external drive, a run in which every pass reads records no earlier pass read, and any engine.
 
-## WNR4 record codec: container sizes, ratio and decode speed (2026-11-21 to 2026-11-27)
+## WNR4 record codec: container sizes, ratio and decode speed (2026-11-21 to 2026-12-02)
 
-WNR4 (codec 8, [WNR4-SPEC.md](WNR4-SPEC.md)) defines four record kinds: **MX** (MXFP4), **NV** (NVFP4), **GG** (GGUF 2-bit/4-bit slices) and **I4** (int4-g64). Whole-model WEX4+WNR4 containers have been built for DeepSeek V4.1 REAP-192 (MX), Qwen3.8-Flash-Next MXFP4 (MX), Qwen3.8-Flash-Next INT4-g64 (I4: `G=4` production and `G=32` archive) and Qwen3.8-Flash-Next UD-IQ1_M (GG); CPU/CUDA decode is wired in the maintainer's engine tree for kind MX (DeepSeek, helper feature 64) and kind I4 (`qwen38`, helper feature 128, live-verified on RTX 5090). Sources: kinds MX and NV from section 5 of [wnr4-research-20261121.md](reports/wnr4-research-20261121.md) and [research/wnr4-20261121](../research/wnr4-20261121/README.md) (RTX 5090 with 170 SMs, CUDA 13.4, `sm_120`; Ryzen 9 7950X3D); kind GG from [research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md); kind I4 from [research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md) and 2026-11-26 v2 CUDA / engine verification runs. Code and build commands: [wnr4/README.md](../wnr4/README.md).
+WNR4 (codec 8, [WNR4-SPEC.md](WNR4-SPEC.md)) defines four record kinds: **MX** (MXFP4), **NV** (NVFP4), **GG** (GGUF 2-bit/4-bit slices) and **I4** (int4-g64). Whole-model WEX4+WNR4 containers have been built for DeepSeek V4.1 REAP-192 (MX), Qwen3.8-Flash-Next MXFP4 (MX `G=32` `pb=5` `required=0x4` byte-exact, plus pre-bit `G=8`), Qwen3.8-Flash-Next INT4-g64 (I4: `G=4` production and `G=32` archive) and Qwen3.8-Flash-Next UD-IQ1_M (GG); CPU/CUDA decode is wired in the maintainer's engine tree for kind MX (DeepSeek, helper feature 64) and kind I4 (`qwen38`, helper feature 128, live-verified on RTX 5090). Sources: kinds MX and NV from section 5 of [wnr4-research-20261121.md](reports/wnr4-research-20261121.md), [research/wnr4-20261121](../research/wnr4-20261121/README.md), [research/wnr4-gpu-rerun-20261127](../research/wnr4-gpu-rerun-20261127/README.md), and [research/libwex-wnr4-20261202](../research/libwex-wnr4-20261202/README.md); kind GG from [research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md); kind I4 from [research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md). Code and build commands: [wnr4/README.md](../wnr4/README.md).
 
-**Whole-model WEX4 + WNR4 containers built (2026-11-21 to 2026-11-26):**
+**Whole-model WEX4 + WNR4 containers built (2026-11-21 to 2026-12-02):**
 
 | Model & weights | Kind | Experts | Baseline / RAW container | WEX4 + WNR4 container | Ratio | Saved | Verification |
 |---|---|---:|---:|---:|---:|---:|---|
 | DeepSeek V4.1 REAP-192 (MXFP4) | MX (CZ) | 7,680 | 144,388,915,200 B (safetensors) | **122,872,295,424 B** (122.87 GB) | **0.851** | 21.52 GB | built on NVMe (vs WNR3-CZ 123.31 GB, 0.854) |
-| Qwen3.8-Flash-Next (MXFP4) | MX | 24,576 | 64,172,851,200 B (safetensors) | **56,847,855,616 B** (56.85 GB) | **0.886** | 7.33 GB | built on NVMe (0.885 vs WEX4 RAW 64.25 GB) |
+| Qwen3.8-Flash-Next (MXFP4, `G=32` `pb=5`, `required=0x4`) | MX (`G=32`) | 24,576 | 64,251,047,936 B (WEX4 RAW) | **56,328,056,832 B** (56.33 GB) | **0.8767** | **7.92 GB** | verified 24,576/24,576 byte-exact (`wex4_verify` + CPU 32T + RTX 5090 v2 **366.5 GB/s** / **0.085 ms**); root `0e4c4601...4fcd4` ([research/libwex-wnr4-20261202](../research/libwex-wnr4-20261202/README.md)) |
+| Qwen3.8-Flash-Next (MXFP4, pre-bit `G=8`) | MX (`G=8`) | 24,576 | 64,172,851,200 B (safetensors) | **56,847,855,616 B** (56.85 GB) | **0.886** | 7.33 GB | built on NVMe (0.885 vs WEX4 RAW 64.25 GB) |
 | Qwen3.8-Flash-Next (INT4-g64, `G=4` prod) | I4 (`G=4`) | 24,576 | 67,995,492,352 B (WEX4 RAW) | **53,961,261,056 B** (53.96 GB) | **0.7935** | 14.03 GB | verified 24,576/24,576 byte-exact; root `48931287...75d7c`; live in `qwen38` (feature 128) |
 | Qwen3.8-Flash-Next (INT4-g64, `G=32` archive) | I4 (`G=32`) | 24,576 | 67,995,492,352 B (WEX4 RAW) | **53,294,047,232 B** (53.29 GB) | **0.7836** | 14.70 GB | verified 24,576/24,576 byte-exact ([research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md)) |
 | Qwen3.8-Flash-Next (UD-IQ1_M, 2-bit GGUF) | GG | 24,576 | 34,862,370,816 B (WEX4 RAW) | **33,377,181,696 B** (33.38 GB) | **0.957** | 1.49 GB | verified 24,576/24,576 byte-exact ([research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md)) |
@@ -360,6 +361,14 @@ For one record alone at G = 128 WNR3's kernels are slightly faster (4.3 against 
 | Qwen3.8 NV, G = 128 | 0.88479 | **0.517 ms** (5.3 GB/s) | 42.4 | 82.6 | 149.2 | **257.6** | **61.9 GB/s** |
 | V4.1 MX, G = 32 | 0.85089 | **0.105 ms** (178.6 GB/s) | 301.0 | **364.8** (job-list 366.6) | — | — | **65.7 GB/s** |
 | V4.1 MX, G = 128 | 0.84880 | **0.329 ms** (57.2 GB/s) | 289.2 | **323.1** | — | — | **65.7 GB/s** |
+
+**Kinds MX and NV, CUDA v2 on real Qwen3.8 records and multi-architecture GPUs (2026-12-02, [research/libwex-wnr4-20261202](../research/libwex-wnr4-20261202/README.md)).** On 64 real Qwen3.8-Flash-Next MXFP4 records (`G=32`, `pb=5`, `required=0x4`, sampled across all 48 layers; 64/64 bit-exact against CPU `wnr4_decode`), RTX 5090 `WNR4-MX v2` achieves **0.085 ms** (`30.8 GB/s`) at `b=1` and **0.456 ms** (**366.5 GB/s**) at `b=64` (kernel only, L2 flushed), with ABI-6 bridge async2 at **60.9–61.2 GB/s** (`0.107 ms` at `b=1`). Multi-architecture verification of `wnr4/tests/test_wnr4_gpu.cu`:
+
+| GPU | Arch | CUDA | Ring path | Peak kernel (GB/s) | Bridge e2e (GB/s) | Verdict |
+|---|---|---|---|---:|---:|---|
+| GTX 1080 Ti | `sm_61` | 12.8 | Pascal scalar fallback (`< sm_80`) | 36.7 | 10.9 | **ALL OK** |
+| RTX 3070 | `sm_86` | 13.4 | Ampere `cp.async` | 66.5 | 13.6 | **ALL OK** |
+| RTX 5090 | `sm_120` | 13.4 | Blackwell `cp.async` + UR | **366.5** | **65.2** | **ALL OK** |
 
 **Kinds MX and NV, CPU** (reference decoder, scalar with an AVX2 16-symbol search, OpenMP over tiles; `cpu-*.log`): 0.057-0.060 GB/s per thread on the MXFP4 records (0.050-0.051 on NVFP4), 2.2x WNR3's reference decoder (0.027); with 16-32 threads 0.71 GB/s on a batch of 64 Qwen3.8 MX records, 0.60 on a batch of 64 NVFP4 records and 0.63 on a batch of 8 V4.1 records. That is above the shipped WNR3 fast decoder's 0.15-0.5 GB/s, but a fallback: a SIMD lane-parallel decoder is not written.
 
@@ -416,6 +425,40 @@ At batch 32, asynchronous 2-in-flight decode is reported at **70.3–72.0 GB/s**
 **Engine verification (`qwen38` + `kaira_wex_cuda.dll` feature 128, 2026-11-26, RTX 5090, `G = 4` container):** with the v2 CUDA decoder (`0.027 ms` kernel / `0.122 ms` sync / `0.069 ms` async2 per record), the maintainer's `qwen38` engine decodes WNR4-I4 records directly on GPU via helper feature bit 128 (with CPU `wnr4_i4_decode` fallback). Warmstart of 8,832 resident experts completed in **10.4 s** (~2.35 GB/s NVMe + GPU decode + VRAM upload), achieving **0.26 s TTFT** and **32.75 tok/s** (masked profile, 0 errors); a live NVMe streaming miss stress test (`CUDA_EXPERT_GB=6`, no mask, `COLI_WEX_VERIFY=1`) exercised **12,383 live misses**, **1,354 GPU WNR4-I4 decode waves** (feature 128), **10,703 `QT_GPU_MISS=2` GPU misses** (**0 CPU fallbacks**), and **13,131 SHA-256 verified reads** with 0 errors. These are measurements of the maintainer's engine, **reported without a log in this repository** (no engine is in it); of the figures in this paragraph only the `0.027 ms` kernel time is in a tracked log ([research/wnr4-gpu-rerun-20261127](../research/wnr4-gpu-rerun-20261127/README.md)).
 
 On an int4-g64 export of the NVFP4 checkpoint of Inkling-2-Mini, 90% of the scales miss the lattice and escape: 0.88139 of raw, more than zstd -19 (0.8406); kind 3 is intended for int4 exports of FP8 block-scaled checkpoints, and the run's verdict for this export is no ([research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md)). A whole-model kind I4 container of that export is nevertheless published: `inkling-2-mini/inkling2_mini_int4g64.wnr4i4.wex`, 12,109,963,264 B, in the Hugging Face catalogue [KairaCode/Kaira-WEX4-Experts](https://huggingface.co/KairaCode/Kaira-WEX4-Experts) (listing read on 2026-11-27). Both facts stand: nothing in this repository measures that file (its ratio to its RAW records, its decode speed) or says why kind I4 was chosen for it.
+
+## `libwex` Single-NVMe + L2 Cache & Core C I/O A/B (2026-12-02)
+
+Tracked real-container and I/O A/B on Windows 11 (Ryzen 9 7950X3D, RTX 5090 `sm_120`, CUDA 13.4, single NVMe `win-overlapped` Direct I/O). Raw data and conditions: [research/libwex-wnr4-20261202](../research/libwex-wnr4-20261202/README.md).
+
+- **`test_libwex_io` single-NVMe (48 MiB, `direct=1`, `qd=6`):** Raw OVERLAPPED `7,597.8 ->` **9,401.3 MiB/s (+23.7%)**; Streaming 2 MiB + SHA-256 `5,898.3 ->` **6,414.8 MiB/s (+8.8%)**.
+- **`libwex` real Qwen3.8 WNR4-MX v2 (`G=32`, 2.29 MiB stored / 2.61 MiB decoded) & DeepSeek V4.1 REAP WNR4-MX (`G=32`, 16.04 MiB / 18.80 MiB):**
+
+| Container & mode | B | Before (ms) | After (ms) | Delta | After Exp/s | After Dec GB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.8 Cold-NVMe Ver=ON GPU-Dev | 1 | 3.715 | **2.939** | **-20.9%** | **340.3** | 0.89 |
+| Qwen3.8 Cold-NVMe Ver=ON Host-Scr | 1 | 3.792 | **3.053** | **-19.5%** | **327.6** | 0.86 |
+| Qwen3.8 Hot-L2Pin Ver=OFF Host-Scr | 1 | 0.285 | **0.260** | **-8.8%** | **3,841.7** | 10.03 |
+| Qwen3.8 Hot-L2Pin Ver=OFF GPU-Dev | 1 | 0.198 | **0.185** | **-6.6%** | **5,396.7** | 14.09 |
+| Qwen3.8 Hot-L2Pin Ver=OFF GPU-Dev | 64 | 3.169 | **2.990** | **-5.6%** | **21,405.4** | 55.89 |
+| Qwen3.8 Hot-L2Pin Ver=OFF GPU-E8M0 | 64 | 3.146 | **2.924** | **-7.1%** | **21,887.1** | **57.15** |
+| V4.1 Cold-NVMe Ver=ON GPU-Dev | 1 | 18.712 | **17.007** | **-9.1%** | **58.8** | 1.11 |
+| V4.1 Hot-L2Pin Ver=OFF GPU-Dev | 1 | 0.459 | **0.442** | **-3.7%** | **2,260.4** | 42.50 |
+| V4.1 Hot-L2Pin Ver=OFF GPU-Dev | 8 | 2.639 | **2.456** | **-6.9%** | **3,257.5** | 61.24 |
+| V4.1 Hot-L2Pin Ver=OFF GPU-E8M0 | 16 | 5.182 | **4.697** | **-9.4%** | **3,406.2** | **64.04** |
+
+- **Core `c/` & `wex4/wnr4mx.py`:** `c/expert_store_wex.c` unlocked Direct I/O raises 4T concurrent cache hits during cold I/O from `0.1 kHits/s` to **19.2–21.0 MHits/s** and 8T parallel cold Direct I/O from `5,957 MB/s` to **6,781–10,320 MB/s (+73%)**; `c/qwen38_wex.h` FLS event caching cuts `q38_wex_read2` latency by **-9.0%** (256 KiB) / **-14.5%** (8 KiB) with 0 handle leaks; `wex4/wnr4mx.py` multithreaded `pack` (`--jobs`) accelerates **2.67x** (`38.3 -> 102.1 MB/s`) and batched `verify` **6.67x** (`51.3 -> 342.2 MB/s`) with identical WEX4 root.
+
+## Graph-guided 100%-lossless MoE inference accelerations (2026-12-02)
+
+Four lossless research accelerations verified with 0 warnings and 100% bit/token identity ([research/moe-graph-accel-20261202](../research/moe-graph-accel-20261202/README.md)):
+
+| Acceleration | Component | Measured result (2026-12-02) |
+|---|---|---|
+| `#1` Multi-hop NVMe transition prefetcher (`L -> L+1..L+3`) | `wex_route_graph.h` (`2.55–2.86 us/wave`) | **79.55%** (V4.1) / **83.09%** (Qwen3.8) recall (**3.23–3.82x** vs LFU); **37.61%** / **50.99%** NVMe demand misses hidden (**8.5–17.1x** vs LFU) |
+| `#2` God-node VRAM pinning + community-aware eviction | `wex_route_graph.h` (Louvain + bridge ranking) | **-1.9% to -12.3%** cache misses vs LRU (**-32.4% to -75.0%** vs LFU) across 8–20% VRAM budgets |
+| `#3` Community-clustered WEX4 physical disk layout | `wex4/wex4_cluster_layout.py` | **0 seeks / 0 B gap** (down from 354 seeks / 87.2 MB wasted span); **1.49x** faster unbuffered wave read (`92.4 -> 62.1 us`, `8,019 MiB/s`), **8.0x** fewer read syscalls, 100% identical content digest |
+| `#4a` Lossless suffix-graph speculative drafter | `spec_cudagraph/wex_suffix_graph.h` | **7.60 M tok/s** ingest, **195–805 ns/call** draft; **1.97–2.14x** exact tok/fwd on C code, **2.92–3.80x** on JSON, **4.33–10.02x** on code edits |
+| `#4b` `WNR4-MX v2` CUDA Graph capture & dynamic `SetParams` | `spec_cudagraph/bench_wnr4_cudagraph.cu` | **64/64** real Qwen3.8 records bit-exact (`0.085 ms` `b=1`, `365.3 GB/s` `b=64`); **10.9–16.7x** lower static / **3.4–4.0x** lower dynamic 48-layer CPU dispatch (`0.92–0.96 us/layer`, zero recapture) |
 
 ## Earlier results
 

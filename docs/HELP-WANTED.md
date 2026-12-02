@@ -176,9 +176,10 @@ measured; it is not known to fail.
 - **Sanitizers:**
   - **Today:** CI runs the CPU checks and the fuzz replay under ASan and UBSan on x86-64 Linux (the
     `linux-sanitizers` job of `.github/workflows/ci.yml`, which holds the exact `WEX_CFLAGS`, the
-    sanitizer options and the preload of the ASan runtime), on ARM64 Linux (`linux-arm-sanitizers`,
-    gcc, the same flags) and on macOS with Apple clang (`macos-clang`, where the ASan runtime is put
-    into the Python interpreter with `DYLD_INSERT_LIBRARIES`). On the two ARM64 systems the NEON
+    sanitizer options and the preload of the ASan runtime), on ARM64 Linux (`linux-arm-sanitizers` and
+    `linux-arm-sanitizers-replay`, gcc, the same flags) and on macOS with Apple clang
+    (`macos-clang-sanitizers`, where the ASan runtime is put into the Python interpreter with
+    `DYLD_INSERT_LIBRARIES`). On the two ARM64 systems the NEON
     kernel of the fast decoder runs under both, in the library the tests load into Python, in its
     own harness and in the fuzz replay; no sanitizer reported an error in the code in the green
     runs of the three jobs listed in [CHANGELOG.md](../CHANGELOG.md) (2026-11-15). The jobs
@@ -235,7 +236,7 @@ measured; it is not known to fail.
     `wex4/fuzz/run.sh --replay` with a Homebrew GNU gcc named in `CC`. The `macos-clang` job runs
     the same with Apple clang (`CC=clang`) and the `libomp` of Homebrew, whose flags go in
     `WEX_OPENMP` (Apple clang refuses `-fopenmp`; the line is in `scripts/build_cpu_check.sh`), and
-    then both again under ASan and UBSan. The Fuzz workflow runs the libFuzzer harnesses there
+    `macos-clang-sanitizers` runs both again under ASan and UBSan. The Fuzz workflow runs the libFuzzer harnesses there
     (section "Fuzzing" above).
   - **Still open, not tried:** an Intel Mac; ThreadSanitizer on macOS; and the set-up lines on a
     Mac of your own: those of the README (`brew install gcc`, `CC=gcc-15`, or `brew install libomp`
@@ -265,7 +266,7 @@ measured; it is not known to fail.
     per CPU, Apple silicon, Apple clang").
   - **Today, SVE:** kernel 2 (the gathers, which NEON lacks) has an SVE version since 2026-11-15. It
     is built only with an SVE flag (`-march=armv8-a+sve`, or `-mcpu=native` on a CPU with SVE), and
-    NEON kernel 1 stays the default. The `linux-arm` runner has SVE with 128-bit vectors: there the
+    NEON kernel 1 stays the default. The `linux-arm-sve` job runs on an ARM runner with 128-bit SVE vectors: there the
     kernel is byte-identical to the reference decoder (also at 256, 512 and 2048 bits under QEMU,
     which checks bytes only; at 2048 bits the test records form no group of 3 vectors, so that code
     never ran, and groups of 2 vectors only in `mutate`), and its fastest variant is 1.23 times
@@ -300,18 +301,18 @@ measured; it is not known to fail.
 ## 4. A second, independent implementation
 
 - **Today, a reader in Go:** [impl/go-wex4](../impl/go-wex4/README.md) is a reader and verifier
-  written from the specification pages only, with the WBP1 and the WNR3 decoder (and, since
-  2026-11-15, a writer: below). It gives the manifest's verdict, reject class and root on all 136
-  rows of [wex4/vectors](../wex4/vectors/README.md), and since 2026-11-15 the content digest of the
-  accepted ones (the `go-reader` job of CI runs it). Passing the 112 rows of 2026-11-14 was not
+  written from the specification pages only, with WBP1, WNR3, and all four WNR4 decoders (MX, NV, GG, I4;
+  plus a writer since 2026-11-15: below). It gives the manifest's verdict, reject class, root, and content
+  digest on all 159 rows of [wex4/vectors](../wex4/vectors/README.md) (the `go-reader` job of CI runs it).
+  Passing the 112 rows of 2026-11-14 was not
   enough: on two kinds of file outside the manifest its first version gave another verdict than the
   reference ([SPEC-NOTES.md](../impl/go-wex4/SPEC-NOTES.md), A6 and A9); it now gives the
   reference's, and since 2026-11-15 both kinds are vectors.
 - **Today, a reader in Rust:** [impl/rust-wex4](../impl/rust-wex4/README.md) is a second reader and
-  verifier written from the pages only (WEX4-SPEC, WNR3-SPEC, WNR2-REFERENCE, the glossary and the
-  vectors README), with its own SHA-256 and the WBP1 and WNR3 decoders; the reference code and the Go
-  reader's code and notes were opened only after it passed the 112 rows of 2026-11-14. Since the merges
-  (2026-11-16) it gives the manifest's verdict, reject class, root and content digest on all 136 rows
+  verifier written from the pages only (WEX4-SPEC, WNR3-SPEC, WNR2-REFERENCE, WNR4-SPEC, the glossary and the
+  vectors README), with its own SHA-256 and WBP1, WNR3, and all four WNR4 decoders (MX, NV, GG, I4);
+  the reference code and the Go reader's code and notes were opened only after it passed the 112 rows of
+  2026-11-14. It gives the manifest's verdict, reject class, root and content digest on all 159 rows
   (one class was moved for a vector of 2026-11-15: part F of its notes), and it accepts three files of
   [impl/go-wex4/testdata](../impl/go-wex4/testdata/README.md) (one with WNR3 records in ceil form)
   with the reference's content digest and refuses the fourth (the `rust-reader` job of CI runs it and
@@ -422,11 +423,13 @@ measured; it is not known to fail.
   in. The search of 2026-11-15 ("Limits" in [wex4/README.md](../wex4/README.md#naming-profiles)) found
   only checkpoints whose name contains MXFP4, did not open the GGUF and MLX exports, and could not read
   `amd/Qwen3-VL-235B-A22B-Instruct-MXFP4`, which is gated (its files need an accepted agreement).
-- **Does not fit without a format change** (open an issue first): expert records for float or FP8
-  experts (Mixtral, Qwen3 MoE and GLM-4.5 as published in BF16, Kimi K2 as published in FP8), for
-  gpt-oss, ZAYA1 and Inkling, which hold all the experts of a layer in one tensor, and for experts with
-  two matrices (`amd/gpt-oss-20b-w-mxfp4-a-bf16`, and `Inferact/Qwen3.8-2.4T-A95B-MXFP4`, whose scales
-  are also F32). Today `pack` stores those as ordinary tensors.
+- **FP8 / int4 vs MXFP4 expert records:** `wex4/wex4_convert.py pack` now supports `--experts fp8 [--experts-only]`
+  and `--experts int4` to group FP8/int4 routed experts into one non-EXPERT RAW record per expert (plus
+  `--extra FILE` for extra files and `check` to verify a WEX4 file against its upstream safetensors).
+  Still does not fit without a format change (open an issue first): EXPERT-flagged records for float/BF16
+  experts (Mixtral, Qwen3 MoE and GLM-4.5 as published in BF16), for gpt-oss, ZAYA1 and Inkling (which hold
+  all experts of a layer in one tensor), and for experts with two matrices (`amd/gpt-oss-20b-w-mxfp4-a-bf16`,
+  and `Inferact/Qwen3.8-2.4T-A95B-MXFP4`, whose scales are also F32), which `pack` stores as ordinary tensors.
 - **Done when:** convert → verify → downgrade round-trips byte for byte on the fixture, and for a real
   checkpoint on the checkpoint. Today the first holds for all sixteen profiles, the round trip holds on 8
   real experts of three of them, and pack → verify → unpack holds on one whole checkpoint for `qwen38`
@@ -619,9 +622,10 @@ measured; it is not known to fail.
     written from the specification with the reference closed; MX and NV added on 2026-11-27).
     Since 2026-11-27 EXPERT codec-8 records (kinds MX and NV) have their required feature bit (bit 2,
     `WNR4_EXPERT`: [WEX4-SPEC](WEX4-SPEC.md) 7.3), a public writer (`wex4/wnr4mx.py`) and, with kinds GG
-    and I4, 18 conformance vectors in `wex4/vectors/`.
+    and I4, 20 conformance vectors in `wex4/vectors/`.
     The CPU tests (`bash scripts/build_wnr4_check.sh`, run in CI) include a mutation fuzz for each kind;
-    the GPU code has run on one GPU only (an RTX 5090, `sm_120`).
+    the MX/NV v2 CUDA decoder has been verified across three NVIDIA architectures (`sm_61` GTX 1080 Ti,
+    `sm_86` RTX 3070, and `sm_120` RTX 5090).
   - **Still open:**
     - a decoder of kinds MX and NV written from the pages alone: the Go and Rust ones arrived on
       2026-11-27 in the same commit as the reference's own container code, and nothing records that they
@@ -733,8 +737,9 @@ listed above as well.
   records is in (smaller files, slower CPU decode), and since 2026-11-21 nvCOMP and NVDEC against WNR3
   and WNR4 on one GPU (nvCOMP-ANS: larger files, much faster decode); whole checkpoints, other CPUs and
   other GPUs are open *(open to you, section 8)*.
-- **WNR4:** GPU-parallel successor of WNR3 (codec 8, blob kind 3: kinds MX, NV, GG and I4 implemented in `wnr4/` with CUDA helper ABI 6; Go and Rust decode all four kinds; maintainer's engine tree decodes MX with helper feature 64 and I4 with helper feature 128). Since 2026-11-27 EXPERT codec-8 records have a required feature bit (bit 2) and codec 8 has 18 conformance vectors. Still open: SIMD lane-parallel CPU decoder, Vulkan/non-NVIDIA decoder, and libFuzzer harnesses for `wnr4/` ([WNR4-SPEC.md](WNR4-SPEC.md) section 8);
+- **WNR4:** GPU-parallel successor of WNR3 (codec 8, blob kind 3: kinds MX, NV, GG and I4 implemented in `wnr4/` with CUDA helper ABI 6; Go and Rust decode all four kinds; maintainer's engine tree decodes MX with helper feature 64 and I4 with helper feature 128). Since 2026-11-27 EXPERT codec-8 records have a required feature bit (bit 2) and codec 8 has 20 conformance vectors. Still open: SIMD lane-parallel CPU decoder, Vulkan/non-NVIDIA decoder, and libFuzzer harnesses for `wnr4/` ([WNR4-SPEC.md](WNR4-SPEC.md) section 8);
   the codec work left is open *(open to you, section 8)*.
+- **`libwex/` (C99 SDK, ABI v1):** standalone WEX4 store, L2 compressed-RAM cache, adaptive async I/O, optional CUDA backend, CLI/HTTP/MCP server, `pywex`, and five engine adapters ([libwex/README.md](../libwex/README.md)), tested on a 4-OS CI matrix. Open: bare-metal Linux `io_uring` and macOS `F_NOCACHE` benchmarks on real NVMe hardware, non-NVIDIA GPU backend (Vulkan/HIP/Metal), and unifying in-memory WNR4 entry codec IDs with `c/wex_format.h`.
 - **A first tagged release** of the specifications (WEX4 4.0, WNR3 v1) with the conformance vectors, so
   other implementations can name the version they pass.
 

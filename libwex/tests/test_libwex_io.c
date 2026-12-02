@@ -537,7 +537,52 @@ int main(void) {
             goto cleanup;
         }
 
-        printf("[PASS] streaming 2 MiB SHA-256 overlap + 1-bit corruption + skip/unfed (hash_s=%.4fs)\n",
+        /* 7f: Persistent pooled SHA-256 verifier + fine-grained stream_chunks == 2 */
+        {
+            wex_sha_pool_t *pool = wex_sha_pool_create(4);
+            if (!pool) { fprintf(stderr, "FAIL: wex_sha_pool_create\n"); goto cleanup; }
+            for (int round = 0; round < 3; round++) {
+                wex_io_req_t fine_req;
+                memset(&fine_req, 0, sizeof(fine_req));
+                fine_req.file_offset   = offs[3];
+                fine_req.length        = lens[3]; /* 4 MiB */
+                fine_req.buf           = read_buf + offs[3];
+                fine_req.stream_chunks = 2; /* fine-grained 512 KiB streaming on Windows */
+                memset(fine_req.buf, 0, (size_t)fine_req.length);
+
+                const uint8_t *exp1[1] = { expected_digests[3] };
+                wex_sha_batch_t *pb = wex_sha_batch_begin_pooled(pool, 1, exp1);
+                if (!pb) { fprintf(stderr, "FAIL: sha_batch_begin_pooled\n"); wex_sha_pool_destroy(pool); goto cleanup; }
+                memset(&cb, 0, sizeof(cb));
+                cb.sha = pb;
+                int pbad = wex_io_read_batch(io1, &fine_req, 1, test_on_chunk, test_on_done, &cb);
+                int pok[1] = { 0 };
+                (void)wex_sha_batch_finish(pb, pok);
+                if (pbad != 0 || !pok[0] || cb.chunk_order_bad || cb.done_before_last ||
+                    !cb.chunk_saw_last[0] || cb.done_calls[0] != 1 ||
+                    memcmp(fine_req.buf, ref + offs[3], (size_t)fine_req.length) != 0) {
+                    fprintf(stderr, "FAIL: pooled fine streaming round=%d bad=%d ok=%d order_bad=%d\n",
+                            round, pbad, pok[0], cb.chunk_order_bad);
+                    wex_sha_pool_destroy(pool);
+                    goto cleanup;
+                }
+            }
+            /* Verify concurrent busy-pool fallback while one pooled batch is active */
+            wex_sha_batch_t *pb1 = wex_sha_batch_begin_pooled(pool, 1, &exp_ptrs[0]);
+            wex_sha_batch_t *pb2 = wex_sha_batch_begin_pooled(pool, 1, &exp_ptrs[1]);
+            wex_sha_batch_feed(pb1, 0, ref + offs[0], 0, lens[0], 1);
+            wex_sha_batch_feed(pb2, 0, ref + offs[1], 0, lens[1], 1);
+            int pok1[1] = { 0 }, pok2[1] = { 0 };
+            (void)wex_sha_batch_finish(pb2, pok2);
+            (void)wex_sha_batch_finish(pb1, pok1);
+            wex_sha_pool_destroy(pool);
+            if (!pok1[0] || !pok2[0]) {
+                fprintf(stderr, "FAIL: pooled concurrent fallback got [%d,%d]\n", pok1[0], pok2[0]);
+                goto cleanup;
+            }
+        }
+
+        printf("[PASS] streaming 2 MiB SHA-256 overlap + pooled fine-chunk + 1-bit corruption + skip/unfed (hash_s=%.4fs)\n",
                hash_s);
     }
 

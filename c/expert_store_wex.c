@@ -88,12 +88,46 @@ static const char *wex_path_basename(const char *path) {
     return slash ? slash + 1 : path;
 }
 
+#ifdef _WIN32
+static INIT_ONCE wex_fls_once = INIT_ONCE_STATIC_INIT;
+static DWORD wex_fls_key = FLS_OUT_OF_INDEXES;
+
+static VOID WINAPI wex_fls_event_free(PVOID data) {
+    if (data) CloseHandle((HANDLE)data);
+}
+
+static BOOL CALLBACK wex_fls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    wex_fls_key = FlsAlloc(wex_fls_event_free);
+    return TRUE;
+}
+
+/* Per-thread manual-reset Win32 event cached in FLS: zero per-read CreateEventA/CloseHandle
+ * overhead and automatic CloseHandle on thread exit (no handle leaks on thread-pool churn). */
+static HANDLE wex_thread_event(int *ephemeral) {
+    *ephemeral = 0;
+    InitOnceExecuteOnce(&wex_fls_once, wex_fls_init, NULL, NULL);
+    if (wex_fls_key != FLS_OUT_OF_INDEXES) {
+        HANDLE ev = (HANDLE)FlsGetValue(wex_fls_key);
+        if (ev) return ev;
+        ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (ev) {
+            if (FlsSetValue(wex_fls_key, ev)) return ev;
+            CloseHandle(ev);
+        }
+    }
+    *ephemeral = 1;
+    return CreateEventA(NULL, TRUE, FALSE, NULL);
+}
+#endif
+
 /* Every direct read has aligned source, destination and size. Short reads,
  * including a truncated file after open, never publish a cache entry. */
 static int wex_read_exact(WexFile file, void *buffer, size_t bytes, uint64_t offset) {
     unsigned char *dst = (unsigned char *)buffer;
 #ifdef _WIN32
-    HANDLE event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    int ephemeral = 0;
+    HANDLE event = wex_thread_event(&ephemeral);
     if (!event) return -1;
     while (bytes) {
         /* Cap each OVERLAPPED ReadFile to 16 MiB (4 KiB-aligned for NO_BUFFERING): single >256 MiB
@@ -108,10 +142,13 @@ static int wex_read_exact(WexFile file, void *buffer, size_t bytes, uint64_t off
         BOOL ok = ReadFile(file, dst, chunk, &got, &ov);
         if (!ok && GetLastError() == ERROR_IO_PENDING)
             ok = GetOverlappedResult(file, &ov, &got, TRUE);
-        if (!ok || got != chunk) { CloseHandle(event); return -1; }
+        if (!ok || got != chunk) {
+            if (ephemeral) CloseHandle(event);
+            return -1;
+        }
         dst += chunk; offset += chunk; bytes -= chunk;
     }
-    CloseHandle(event);
+    if (ephemeral) CloseHandle(event);
 #else
     while (bytes) {
         size_t chunk = bytes > 0x7ffff000U ? 0x7ffff000U : bytes;
@@ -128,6 +165,7 @@ typedef struct WexSlot {
     int layer;
     int expert;
     unsigned references;
+    int loading;
     uint64_t used;
     unsigned char *slab;
     int lru_prev;
@@ -160,6 +198,8 @@ typedef struct WexStoreState {
     unsigned active_leases;
 
     pthread_mutex_t mutex;
+    pthread_cond_t cv;
+    unsigned loading_waiters;
     ColiExpertStoreStats stats;
     int disk_weights_primary;
     int disk_weights_mirror;
@@ -239,6 +279,31 @@ static inline void wex_touch_lru(WexStoreState *state, int slot_idx) {
         state->lru_head[l] = slot_idx;
 }
 
+static inline void wex_push_lru_head(WexStoreState *state, int slot_idx) {
+    WexSlot *s = &state->slots[slot_idx];
+    int l = s->layer;
+    if (state->lru_head[l] == slot_idx) {
+        return;
+    }
+    if (state->lru_tail[l] == slot_idx) {
+        state->lru_tail[l] = s->lru_prev;
+        if (state->lru_tail[l] >= 0)
+            state->slots[state->lru_tail[l]].lru_next = -1;
+    } else if (s->lru_next >= 0) {
+        state->slots[s->lru_next].lru_prev = s->lru_prev;
+    }
+    if (s->lru_prev >= 0) {
+        state->slots[s->lru_prev].lru_next = s->lru_next;
+    }
+    s->lru_prev = -1;
+    s->lru_next = state->lru_head[l];
+    if (state->lru_head[l] >= 0)
+        state->slots[state->lru_head[l]].lru_prev = slot_idx;
+    state->lru_head[l] = slot_idx;
+    if (state->lru_tail[l] < 0)
+        state->lru_tail[l] = slot_idx;
+}
+
 static int wex_find_or_evict_slot(WexStoreState *state, int layer) {
     /* 1. Fast O(1) allocation: grab next free slot in layer without linear scan */
     if (state->allocated_per_layer[layer] < state->slots_per_layer) {
@@ -249,7 +314,7 @@ static int wex_find_or_evict_slot(WexStoreState *state, int layer) {
     /* 2. Fast O(1) LRU eviction: inspect head of LRU list */
     int victim = state->lru_head[layer];
     while (victim >= 0) {
-        if (state->slots[victim].references == 0) {
+        if (state->slots[victim].references == 0 && !state->slots[victim].loading) {
             int old_exp = state->slots[victim].expert;
             if (old_exp >= 0) {
                 int old_idx = wex_expert_index(state, layer, old_exp);
@@ -305,9 +370,10 @@ static void wex_fill_views(WexSlot *slot, const WexEntry *entry, ColiExpertView 
     view->up.gpu = NULL;
 }
 
-static int wex_load_slot(WexStoreState *state, int slot_idx, int layer, int expert,
-                         const WexEntry *entry) {
-    WexSlot *slot = &state->slots[slot_idx];
+/* Perform Direct I/O read, owner check, and decode into slab without holding state->mutex.
+ * The caller owns the slot exclusively via slot->loading == 1. */
+static int wex_load_slot_io(const WexStoreState *state, unsigned char *slab,
+                            int layer, int expert, const WexEntry *entry) {
     size_t read_offset = wex_record_read_offset(entry);
     if (read_offset > state->record_bytes ||
         entry->total_bytes > state->record_bytes - read_offset) return -1;
@@ -316,26 +382,21 @@ static int wex_load_slot(WexStoreState *state, int slot_idx, int layer, int expe
 #else
     WexFile file = wex_get_file_fd(state, layer, expert);
 #endif
-    if (wex_read_exact(file, slot->slab + read_offset, entry->total_bytes,
+    if (wex_read_exact(file, slab + read_offset, entry->total_bytes,
                        entry->file_offset) != 0 ||
-        !wex_nr3_owner_ok(entry, slot->slab + read_offset, (uint32_t)layer, (uint32_t)expert,
+        !wex_nr3_owner_ok(entry, slab + read_offset, (uint32_t)layer, (uint32_t)expert,
                           state->header_flags) ||
-        coli_wex_decode_record(entry, slot->slab, (size_t)state->record_bytes) != 0) {
+        coli_wex_decode_record(entry, slab, (size_t)state->record_bytes) != 0) {
         const char *wtry = getenv("WEX_READ_RETRY");
         if (wtry && *wtry == '1') {   /* opt-in: default stays exactly upstream */
             wex_retry_pause();
-            if (wex_read_exact(file, slot->slab + read_offset, entry->total_bytes,
+            if (wex_read_exact(file, slab + read_offset, entry->total_bytes,
                                entry->file_offset) == 0 &&
-                wex_nr3_owner_ok(entry, slot->slab + read_offset, (uint32_t)layer, (uint32_t)expert,
+                wex_nr3_owner_ok(entry, slab + read_offset, (uint32_t)layer, (uint32_t)expert,
                                  state->header_flags) &&
-                coli_wex_decode_record(entry, slot->slab, (size_t)state->record_bytes) == 0)
+                coli_wex_decode_record(entry, slab, (size_t)state->record_bytes) == 0)
                 return 0;
         }
-        /* The victim was already unmapped. Keep this slot reusable even when
-         * the first load into a newly allocated slot fails. */
-        slot->expert = -1;
-        slot->references = 0;
-        wex_touch_lru(state, slot_idx);
         return -1;
     }
     return 0;
@@ -351,76 +412,99 @@ static int wex_lookup(ColiExpertStore *store, ColiExpertKey key, ColiExpertView 
         return -1;
     }
 
+    int global_idx = wex_expert_index(state, key.layer, key.expert);
     pthread_mutex_lock(&state->mutex);
     state->stats.requests++;
 
-    int global_idx = wex_expert_index(state, key.layer, key.expert);
-    int slot_idx = state->slot_by_expert[global_idx];
+    for (;;) {
+        int slot_idx = state->slot_by_expert[global_idx];
 
-    if (slot_idx >= 0) {
-        /* CACHE HIT: 0 ms stall, instant O(1) cached view transfer */
+        if (slot_idx >= 0) {
+            WexSlot *slot = &state->slots[slot_idx];
+            if (slot->loading) {
+                /* Wait for the in-flight Direct I/O + decode of this exact expert. */
+                state->loading_waiters++;
+                pthread_cond_wait(&state->cv, &state->mutex);
+                state->loading_waiters--;
+                continue;
+            }
+            /* CACHE HIT: 0 ms stall, instant O(1) cached view transfer */
+            slot->references++;
+            slot->used = ++state->clock;
+            state->active_leases++;
+            wex_touch_lru(state, slot_idx);
+            state->stats.hits++;
+
+            *view = slot->cached_view;
+            view->key = key;
+            view->lease = slot;
+            pthread_mutex_unlock(&state->mutex);
+            return 0;
+        }
+
+        /* CACHE MISS: validate and reserve a slot, then drop the mutex for Direct I/O */
+        state->stats.misses++;
+        const WexEntry *entry = &state->entries[global_idx];
+        if (!entry->total_bytes || !WEX_IS_ALIGNED(entry->file_offset, WEX_ALIGN)) {
+            pthread_mutex_unlock(&state->mutex);
+            memset(view, 0, sizeof(*view));
+            return -1;
+        }
+
+        uint32_t aligned_read_bytes = entry->total_bytes;
+        if (aligned_read_bytes > state->record_bytes) {
+            pthread_mutex_unlock(&state->mutex);
+            memset(view, 0, sizeof(*view));
+            return -1;
+        }
+
+        slot_idx = wex_find_or_evict_slot(state, key.layer);
+        if (slot_idx < 0) {
+            pthread_mutex_unlock(&state->mutex);
+            memset(view, 0, sizeof(*view));
+            return -1;
+        }
+
         WexSlot *slot = &state->slots[slot_idx];
-        slot->references++;
-        slot->used = ++state->clock;
+        assert(WEX_IS_ALIGNED(slot->slab, WEX_ALIGN));
+        slot->expert = key.expert;
+        slot->layer = key.layer;
+        slot->references = 1;
+        slot->loading = 1;
         state->active_leases++;
+        state->slot_by_expert[global_idx] = slot_idx;
+        unsigned char *slab = slot->slab;
+        pthread_mutex_unlock(&state->mutex);
+
+        int rc = wex_load_slot_io(state, slab, key.layer, key.expert, entry);
+
+        pthread_mutex_lock(&state->mutex);
+        slot->loading = 0;
+        if (rc != 0) {
+            /* Keep this slot reusable even when the first load into a newly allocated slot fails. */
+            state->slot_by_expert[global_idx] = -1;
+            slot->expert = -1;
+            slot->references = 0;
+            if (state->active_leases > 0) state->active_leases--;
+            wex_push_lru_head(state, slot_idx);
+            if (state->loading_waiters) pthread_cond_broadcast(&state->cv);
+            pthread_mutex_unlock(&state->mutex);
+            memset(view, 0, sizeof(*view));
+            return -1;
+        }
+
+        slot->used = ++state->clock;
+        wex_fill_views(slot, entry, &slot->cached_view);
         wex_touch_lru(state, slot_idx);
-        state->stats.hits++;
+        state->stats.bytes_read += aligned_read_bytes;
 
         *view = slot->cached_view;
         view->key = key;
         view->lease = slot;
+        if (state->loading_waiters) pthread_cond_broadcast(&state->cv);
         pthread_mutex_unlock(&state->mutex);
         return 0;
     }
-
-    /* CACHE MISS: Single direct I/O read */
-    state->stats.misses++;
-    const WexEntry *entry = &state->entries[global_idx];
-    if (!entry->total_bytes || !WEX_IS_ALIGNED(entry->file_offset, WEX_ALIGN)) {
-        pthread_mutex_unlock(&state->mutex);
-        memset(view, 0, sizeof(*view));
-        return -1;
-    }
-
-    uint32_t aligned_read_bytes = entry->total_bytes;
-    if (aligned_read_bytes > state->record_bytes) {
-        pthread_mutex_unlock(&state->mutex);
-        memset(view, 0, sizeof(*view));
-        return -1;
-    }
-
-    slot_idx = wex_find_or_evict_slot(state, key.layer);
-    if (slot_idx < 0) {
-        pthread_mutex_unlock(&state->mutex);
-        memset(view, 0, sizeof(*view));
-        return -1;
-    }
-
-    WexSlot *slot = &state->slots[slot_idx];
-    assert(WEX_IS_ALIGNED(slot->slab, WEX_ALIGN));
-
-    if (wex_load_slot(state, slot_idx, key.layer, key.expert, entry) != 0) {
-        pthread_mutex_unlock(&state->mutex);
-        memset(view, 0, sizeof(*view));
-        return -1;
-    }
-
-    slot->expert = key.expert;
-    slot->layer = key.layer;
-    slot->references = 1;
-    slot->used = ++state->clock;
-    state->active_leases++;
-    state->slot_by_expert[global_idx] = slot_idx;
-    wex_fill_views(slot, entry, &slot->cached_view);
-    wex_touch_lru(state, slot_idx);
-
-    state->stats.bytes_read += aligned_read_bytes;
-
-    *view = slot->cached_view;
-    view->key = key;
-    view->lease = slot;
-    pthread_mutex_unlock(&state->mutex);
-    return 0;
 }
 
 static void wex_release(ColiExpertStore *store, ColiExpertView *view) {
@@ -449,7 +533,7 @@ static int wex_prefetch(ColiExpertStore *store, const ColiExpertKey *keys, size_
         }
 
         int global_idx = wex_expert_index(state, keys[i].layer, keys[i].expert);
-        if (state->slot_by_expert[global_idx] >= 0) continue; /* Already resident */
+        if (state->slot_by_expert[global_idx] >= 0) continue; /* Already resident or loading */
 
         const WexEntry *entry = &state->entries[global_idx];
         if (!entry->total_bytes || !WEX_IS_ALIGNED(entry->file_offset, WEX_ALIGN)) continue;
@@ -462,20 +546,33 @@ static int wex_prefetch(ColiExpertStore *store, const ColiExpertKey *keys, size_
 
         WexSlot *slot = &state->slots[slot_idx];
         assert(WEX_IS_ALIGNED(slot->slab, WEX_ALIGN));
-
-        if (wex_load_slot(state, slot_idx, keys[i].layer, keys[i].expert, entry) != 0)
-            continue;
         slot->expert = keys[i].expert;
         slot->layer = keys[i].layer;
         slot->references = 0;
+        slot->loading = 1;
+        state->slot_by_expert[global_idx] = slot_idx;
+        unsigned char *slab = slot->slab;
+        pthread_mutex_unlock(&state->mutex);
+
+        int rc = wex_load_slot_io(state, slab, keys[i].layer, keys[i].expert, entry);
+
+        pthread_mutex_lock(&state->mutex);
+        slot->loading = 0;
+        if (rc != 0) {
+            state->slot_by_expert[global_idx] = -1;
+            slot->expert = -1;
+            wex_push_lru_head(state, slot_idx);
+            if (state->loading_waiters) pthread_cond_broadcast(&state->cv);
+            continue;
+        }
         slot->used = ++state->clock;
         wex_fill_views(slot, entry, &slot->cached_view);
-        state->slot_by_expert[global_idx] = slot_idx;
         wex_touch_lru(state, slot_idx);
 
         accepted++;
         state->stats.prefetched++;
         state->stats.bytes_read += aligned_read_bytes;
+        if (state->loading_waiters) pthread_cond_broadcast(&state->cv);
     }
     pthread_mutex_unlock(&state->mutex);
     return accepted;
@@ -522,6 +619,7 @@ static void wex_destroy(ColiExpertStore *store) {
         if (state->fd_mirror >= 0) close(state->fd_mirror);
 #endif
         pthread_mutex_unlock(&state->mutex);
+        pthread_cond_destroy(&state->cv);
         pthread_mutex_destroy(&state->mutex);
         free(state);
     }
@@ -646,7 +744,7 @@ int coli_v4_expert_store_open_wex(
     WexEntry *entries = NULL, *mirror_entries = NULL;
     WexStoreState *state = NULL;
     ColiExpertStore *store = NULL;
-    int mutex_ready = 0;
+    int mutex_ready = 0, cv_ready = 0;
     const char *failure = "invalid WEX container";
 
     if (options->layers < 0 || options->experts_per_layer < 0 ||
@@ -665,10 +763,20 @@ int coli_v4_expert_store_open_wex(
     uint64_t expert_bytes = hdr->aligned_expert_bytes;
     uint64_t table_off = hdr->table_offset;
     uint32_t header_flags = hdr->flags;
+    int slots_per_layer = 24;
+    {
+        const char *spl = getenv("WEX_SLOTS_PER_LAYER");
+        if (spl && *spl) {
+            char *end = NULL;
+            long v = strtol(spl, &end, 10);
+            if (end != spl && *end == '\0' && v >= 1 && v <= 4096)
+                slots_per_layer = (int)v;
+        }
+    }
     size_t entry_count = (size_t)layers * (size_t)experts;
-    if (entry_count > INT_MAX || layers > INT_MAX / 24 ||
-        (size_t)layers * 24 > SIZE_MAX / sizeof(WexSlot) ||
-        expert_bytes > UINT64_MAX / ((uint64_t)layers * 24)) goto fail;
+    if (entry_count > INT_MAX || layers > INT_MAX / slots_per_layer ||
+        (size_t)layers * (size_t)slots_per_layer > SIZE_MAX / sizeof(WexSlot) ||
+        expert_bytes > UINT64_MAX / ((uint64_t)layers * (uint64_t)slots_per_layer)) goto fail;
     entries = (WexEntry *)wex_alloc_aligned(aligned_table_bytes);
     if (!entries) { failure = "out of memory for WEX entries"; goto fail; }
     if (wex_read_exact(primary, entries, aligned_table_bytes, table_off) != 0) {
@@ -738,7 +846,11 @@ int coli_v4_expert_store_open_wex(
         failure = "failed to initialize WEX cache mutex"; goto fail;
     }
     mutex_ready = 1;
-    state->slots_per_layer = 24;
+    if (pthread_cond_init(&state->cv, NULL) != 0) {
+        failure = "failed to initialize WEX cache condvar"; goto fail;
+    }
+    cv_ready = 1;
+    state->slots_per_layer = slots_per_layer;
     state->slots_total = state->layers * state->slots_per_layer;
     state->slots = (WexSlot *)calloc((size_t)state->slots_total, sizeof(WexSlot));
     state->slot_by_expert = (int *)malloc(entry_count * sizeof(int));
@@ -811,6 +923,7 @@ fail:
         free(state->allocated_per_layer);
         free(state->lru_head);
         free(state->lru_tail);
+        if (cv_ready) pthread_cond_destroy(&state->cv);
         if (mutex_ready) pthread_mutex_destroy(&state->mutex);
         free(state);
     }

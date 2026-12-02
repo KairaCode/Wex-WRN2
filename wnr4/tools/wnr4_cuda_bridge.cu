@@ -74,6 +74,8 @@ struct Slot {
     std::vector<size_t> at;       /* reusable per-record device offset scratch */
     std::vector<Wnr4CudaDirectRec> mrecs;
     std::vector<Wnr4CudaJob> mby_m[3];
+    std::vector<Wnr4GgCudaJob> gby_sub[2], gjobs;
+    std::vector<Wnr4GgCudaCopy> gcopies;
     std::vector<Wnr4I4CudaRec> irecs;
     std::vector<Wnr4I4CudaJob> iby_m[3], ijobs;
     bool busy = false, broken = false, err_dirty = true, has_gpu_work = false;
@@ -282,10 +284,7 @@ WNR4_API int wnr4_cuda_batch_submit(int n, const uint32_t *geo, const unsigned c
     Slot &s = *sp;
     cudaStream_t st = stream ? (cudaStream_t)stream : s.own;
     size_t bytes = 0;
-    s.at.resize((size_t)n);
-    for (int i = 0; i < n; i++) { s.at[(size_t)i] = bytes; bytes += (totals[i] + 255u) & ~(size_t)255u; }
-    if (!grow_dev(s.drec, s.drec_cap, bytes) || !grow_derr(s, (size_t)n) ||
-        !grow_host(s.herr, s.herr_cap, (size_t)n)) return WNR4_E_CUDA;
+    s.at.assign((size_t)n, 0);
     s.status.assign((size_t)n, -1);
     s.mrecs.clear();
     uint32_t batch_G = 0u, ntiles_rec = 0u, tile_base[4] = {};
@@ -299,6 +298,10 @@ WNR4_API int wnr4_cuda_batch_submit(int n, const uint32_t *geo, const unsigned c
             m->host.kind != g.kind || wnr4_parse(records[i], totals[i], &g, &r) ||
             r.model_id != m->host.id || r.owner != owners[i])
             continue;
+        const size_t span = (totals[i] + 255u) & ~(size_t)255u;
+        if (totals[i] > SIZE_MAX - 255u || span > SIZE_MAX - bytes) return WNR4_E_CUDA;
+        s.at[(size_t)i] = bytes;
+        bytes += span;
         s.status[(size_t)i] = 0;
         if (s.mrecs.empty()) {
             batch_G = r.G;
@@ -308,7 +311,6 @@ WNR4_API int wnr4_cuda_batch_submit(int n, const uint32_t *geo, const unsigned c
             uniform_G = false;
         }
         Wnr4CudaDirectRec rec = {};
-        rec.rec = s.drec + s.at[(size_t)i];
         for (uint32_t k = 0; k < 3u; k++) { rec.dst_s[k] = ds[k]; rec.dst_w[k] = dw[k]; }
         rec.owner = r.owner;
         rec.flags = r.flags;
@@ -320,6 +322,9 @@ WNR4_API int wnr4_cuda_batch_submit(int n, const uint32_t *geo, const unsigned c
     }
     const size_t nvalid = s.mrecs.size();
     if (!nvalid) return close_slot(s, cudaSuccess, n, st, ticket, false);
+    if (!grow_dev(s.drec, s.drec_cap, bytes) || !grow_derr(s, (size_t)n) ||
+        !grow_host(s.herr, s.herr_cap, (size_t)n)) return WNR4_E_CUDA;
+    for (Wnr4CudaDirectRec &rec : s.mrecs) rec.rec = s.drec + s.at[(size_t)rec.rec_idx];
 
     if (uniform_G) {
         const uint32_t W = wnr4_cuda_choose_warps((size_t)ntiles_rec * nvalid);
@@ -461,34 +466,46 @@ WNR4_API int wnr4_cuda_gg_batch_submit(int n, uint32_t nseg, const uint32_t *typ
     Slot &s = *sp;
     cudaStream_t st = stream ? (cudaStream_t)stream : s.own;
     size_t all = 0, max_copy = 0;
-    s.at.resize((size_t)n);
-    for (int i = 0; i < n; i++) { s.at[(size_t)i] = all; all += (totals[i] + 255u) & ~(size_t)255u; }
+    s.at.assign((size_t)n, 0);
+    s.status.assign((size_t)n, -1);
+    for (int i = 0; i < n; i++) {
+        Wnr4GgRecord r;
+        if (!records[i] || !dst[i] || wnr4_gg_parse(records[i], totals[i], &g, &r) ||
+            r.model_id != m->host.id || r.owner != owners[i])
+            continue;
+        const size_t span = (totals[i] + 255u) & ~(size_t)255u;
+        if (totals[i] > SIZE_MAX - 255u || span > SIZE_MAX - all) return WNR4_E_CUDA;
+        s.at[(size_t)i] = all;
+        all += span;
+        s.status[(size_t)i] = 0;
+    }
+    if (!all) return close_slot(s, cudaSuccess, n, st, ticket, false);
     if (!grow_dev(s.drec, s.drec_cap, all) || !grow_derr(s, (size_t)n) ||
         !grow_host(s.herr, s.herr_cap, (size_t)n)) return WNR4_E_CUDA;
-    s.status.assign((size_t)n, -1);
-    std::vector<Wnr4GgCudaJob> by_sub[2], jobs;
-    std::vector<Wnr4GgCudaCopy> copies;
+    s.gby_sub[0].clear(); s.gby_sub[1].clear(); s.gjobs.clear(); s.gcopies.clear();
     bool any_valid = false;
-    for (int i = 0; i < n; i++)
-        if (records[i] && dst[i] && !wnr4_gg_cuda_plan(&g, &m->host, records[i], totals[i], owners[i], s.drec + s.at[(size_t)i],
-                                                       (uint32_t)i, dst[i], by_sub, copies)) {
-            s.status[(size_t)i] = 0;
+    for (int i = 0; i < n; i++) {
+        if (s.status[(size_t)i]) continue;
+        if (wnr4_gg_cuda_plan(&g, &m->host, records[i], totals[i], owners[i], s.drec + s.at[(size_t)i],
+                              (uint32_t)i, dst[i], s.gby_sub, s.gcopies))
+            s.status[(size_t)i] = -1;
+        else
             any_valid = true;
-        }
+    }
     if (!any_valid) return close_slot(s, cudaSuccess, n, st, ticket, false);
-    const uint32_t W = wnr4_gg_cuda_jobs(by_sub, jobs);
-    if (!grow_dev(s.dgjob, s.dgjob_cap, jobs.size() + 1u) || !grow_host(s.hgjob, s.hgjob_cap, jobs.size() + 1u) ||
-        !grow_dev(s.dcopy, s.dcopy_cap, copies.size() + 1u) || !grow_host(s.hcopy, s.hcopy_cap, copies.size() + 1u))
+    const uint32_t W = wnr4_gg_cuda_jobs(s.gby_sub, s.gjobs);
+    if (!grow_dev(s.dgjob, s.dgjob_cap, s.gjobs.size() + 1u) || !grow_host(s.hgjob, s.hgjob_cap, s.gjobs.size() + 1u) ||
+        !grow_dev(s.dcopy, s.dcopy_cap, s.gcopies.size() + 1u) || !grow_host(s.hcopy, s.hcopy_cap, s.gcopies.size() + 1u))
         return WNR4_E_CUDA;
-    if (!jobs.empty()) memcpy(s.hgjob, jobs.data(), sizeof(Wnr4GgCudaJob) * jobs.size());
-    if (!copies.empty()) memcpy(s.hcopy, copies.data(), sizeof(Wnr4GgCudaCopy) * copies.size());
-    for (auto &c : copies) max_copy = c.bytes > max_copy ? c.bytes : max_copy;
+    if (!s.gjobs.empty()) memcpy(s.hgjob, s.gjobs.data(), sizeof(Wnr4GgCudaJob) * s.gjobs.size());
+    if (!s.gcopies.empty()) memcpy(s.hcopy, s.gcopies.data(), sizeof(Wnr4GgCudaCopy) * s.gcopies.size());
+    for (auto &c : s.gcopies) max_copy = c.bytes > max_copy ? c.bytes : max_copy;
     cudaError_t e = copy_records_coalesced(s, n, records, totals, st);
-    if (e == cudaSuccess && !jobs.empty()) e = cudaMemcpyAsync(s.dgjob, s.hgjob, sizeof(Wnr4GgCudaJob) * jobs.size(), cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess && !copies.empty()) e = cudaMemcpyAsync(s.dcopy, s.hcopy, sizeof(Wnr4GgCudaCopy) * copies.size(), cudaMemcpyHostToDevice, st);
+    if (e == cudaSuccess && !s.gjobs.empty()) e = cudaMemcpyAsync(s.dgjob, s.hgjob, sizeof(Wnr4GgCudaJob) * s.gjobs.size(), cudaMemcpyHostToDevice, st);
+    if (e == cudaSuccess && !s.gcopies.empty()) e = cudaMemcpyAsync(s.dcopy, s.hcopy, sizeof(Wnr4GgCudaCopy) * s.gcopies.size(), cudaMemcpyHostToDevice, st);
     if (e == cudaSuccess) e = clear_derr_if_dirty(s, st);
-    if (e == cudaSuccess) e = wnr4_gg_cuda_launch(m->dev, m->host.id, s.dgjob, (uint32_t)jobs.size(), W, s.derr, st);
-    if (e == cudaSuccess) e = wnr4_gg_cuda_copy(s.dcopy, (uint32_t)copies.size(), max_copy, st);
+    if (e == cudaSuccess) e = wnr4_gg_cuda_launch(m->dev, m->host.id, s.dgjob, (uint32_t)s.gjobs.size(), W, s.derr, st);
+    if (e == cudaSuccess) e = wnr4_gg_cuda_copy(s.dcopy, (uint32_t)s.gcopies.size(), max_copy, st);
     return close_slot(s, e, n, st, ticket, true);
 }
 
@@ -554,10 +571,7 @@ WNR4_API int wnr4_cuda_i4_batch_submit(int n, uint32_t nmat, const uint32_t *row
     Slot &s = *sp;
     cudaStream_t st = stream ? (cudaStream_t)stream : s.own;
     size_t all = 0;
-    s.at.resize((size_t)n);
-    for (int i = 0; i < n; i++) { s.at[(size_t)i] = all; all += (totals[i] + 255u) & ~(size_t)255u; }
-    if (!grow_dev(s.drec, s.drec_cap, all) || !grow_derr(s, (size_t)n) ||
-        !grow_host(s.herr, s.herr_cap, (size_t)n)) return WNR4_E_CUDA;
+    s.at.assign((size_t)n, 0);
     s.status.assign((size_t)n, -1);
     s.irecs.clear();
     uint32_t batch_G = 0u, ntiles_rec = 0u, tile_base[4] = {};
@@ -568,6 +582,10 @@ WNR4_API int wnr4_cuda_i4_batch_submit(int n, uint32_t nmat, const uint32_t *row
             wnr4_i4_parse(records[i], totals[i], &g, &r) ||
             r.model_id != m->host.id || r.owner != owners[i] || r.G > WNR4_I4_CUDA_MAX_G)
             continue;
+        const size_t span = (totals[i] + 255u) & ~(size_t)255u;
+        if (totals[i] > SIZE_MAX - 255u || span > SIZE_MAX - all) return WNR4_E_CUDA;
+        s.at[(size_t)i] = all;
+        all += span;
         s.status[(size_t)i] = 0;
         if (s.irecs.empty()) {
             batch_G = r.G;
@@ -577,7 +595,6 @@ WNR4_API int wnr4_cuda_i4_batch_submit(int n, uint32_t nmat, const uint32_t *row
             uniform_G = false;
         }
         Wnr4I4CudaRec rec = {};
-        rec.rec = s.drec + s.at[(size_t)i];
         rec.dst = dst[i];
         rec.owner = r.owner;
         rec.rec_idx = (uint32_t)i;
@@ -589,6 +606,9 @@ WNR4_API int wnr4_cuda_i4_batch_submit(int n, uint32_t nmat, const uint32_t *row
     }
     const size_t nvalid = s.irecs.size();
     if (!nvalid) return close_slot(s, cudaSuccess, n, st, ticket, false);
+    if (!grow_dev(s.drec, s.drec_cap, all) || !grow_derr(s, (size_t)n) ||
+        !grow_host(s.herr, s.herr_cap, (size_t)n)) return WNR4_E_CUDA;
+    for (Wnr4I4CudaRec &rec : s.irecs) rec.rec = s.drec + s.at[(size_t)rec.rec_idx];
 
     if (uniform_G) {
         const uint32_t W = wnr4_i4_cuda_choose_warps((size_t)ntiles_rec * nvalid);

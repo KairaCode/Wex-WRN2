@@ -1,0 +1,85 @@
+{
+  "date": "2026-12-02",
+  "machine": {
+    "cpu": "AMD Ryzen 9 7950X3D (16C/32T)",
+    "gpu": "NVIDIA GeForce RTX 5090 (32 GB VRAM, sm_120)",
+    "os": "Windows 11",
+    "compilers": "MSYS2 UCRT64 gcc 16.2, CUDA 13.4"
+  },
+  "qwen38_wnr4_mx_g32_v2": {
+    "raw_bytes": 64251047936,
+    "wnr4_bytes": 56328056832,
+    "ratio_vs_raw": 0.876687,
+    "saved_bytes": 7922991104,
+    "G": 32,
+    "pb": 5,
+    "required_features": "0x4",
+    "wnm4_bytes": 290744,
+    "model_id": "0x6328f82f",
+    "wex4_root": "0e4c4601b28a95e2a78d6c4629beb66d8e1ca2336c346741bbb4756da434fcd4",
+    "records_verified": 24576,
+    "gpu_real_64_records": {
+      "kernel_b1_ms": 0.085,
+      "kernel_b1_gbs": 30.8,
+      "kernel_b64_ms": 0.456,
+      "kernel_b64_gbs": 366.5,
+      "bridge_async2_gbs_min": 60.9,
+      "bridge_async2_gbs_max": 61.2,
+      "bridge_b1_ms": 0.107,
+      "bit_exact_records": 64
+    }
+  },
+  "multi_gpu_wnr4_v2": [
+    {"gpu": "GTX 1080 Ti", "arch": "sm_61", "cuda": "12.8", "path": "Pascal scalar ring fallback", "kernel_gbs": 36.7, "e2e_gbs": 10.9, "status": "ALL OK"},
+    {"gpu": "RTX 3070", "arch": "sm_86", "cuda": "13.4", "path": "Ampere cp.async", "kernel_gbs": 66.5, "e2e_gbs": 13.6, "status": "ALL OK"},
+    {"gpu": "RTX 5090", "arch": "sm_120", "cuda": "13.4", "path": "Blackwell cp.async + UR", "kernel_gbs": 366.5, "e2e_gbs": 65.2, "status": "ALL OK"}
+  ],
+  "libwex_io_single_nvme": {
+    "payload_mib": 48,
+    "direct": 1,
+    "qd": 6,
+    "raw_overlapped_before_mibs": 7597.8,
+    "raw_overlapped_after_mibs": 9401.3,
+    "streaming_sha256_before_mibs": 5898.3,
+    "streaming_sha256_after_mibs": 6414.8
+  },
+  "libwex_qwen38_g32_v2": [
+    {"mode": "Cold-NVMe Ver=OFF Host-Scr", "batch": 1, "before_ms": 3.081, "after_ms": 2.973, "before_exps": 324.6, "after_exps": 336.4, "before_gbs": 0.85, "after_gbs": 0.88},
+    {"mode": "Cold-NVMe Ver=ON Host-Scr", "batch": 1, "before_ms": 3.792, "after_ms": 3.053, "before_exps": 263.7, "after_exps": 327.6, "before_gbs": 0.69, "after_gbs": 0.86},
+    {"mode": "Cold-NVMe Ver=OFF GPU-Dev", "batch": 1, "before_ms": 2.873, "after_ms": 2.808, "before_exps": 348.1, "after_exps": 356.2, "before_gbs": 0.91, "after_gbs": 0.93},
+    {"mode": "Cold-NVMe Ver=ON GPU-Dev", "batch": 1, "before_ms": 3.715, "after_ms": 2.939, "before_exps": 269.2, "after_exps": 340.3, "before_gbs": 0.70, "after_gbs": 0.89},
+    {"mode": "Cold-NVMe Ver=OFF GPU-Dev", "batch": 64, "before_ms": 152.826, "after_ms": 149.744, "before_exps": 418.8, "after_exps": 427.4, "before_gbs": 1.09, "after_gbs": 1.12},
+    {"mode": "Cold-NVMe Ver=ON GPU-Dev", "batch": 64, "before_ms": 153.070, "after_ms": 149.893, "before_exps": 418.1, "after_exps": 427.0, "before_gbs": 1.09, "after_gbs": 1.11},
+    {"mode": "Hot-L2Pin Ver=OFF Host-Scr", "batch": 1, "before_ms": 0.285, "after_ms": 0.260, "before_exps": 3512.5, "after_exps": 3841.7, "before_gbs": 9.17, "after_gbs": 10.03},
+    {"mode": "Hot-L2Pin Ver=OFF Host-Scr", "batch": 8, "before_ms": 1.158, "after_ms": 1.073, "before_exps": 6908.5, "after_exps": 7454.3, "before_gbs": 18.04, "after_gbs": 19.46},
+    {"mode": "Hot-L2Pin Ver=OFF Host-Scr", "batch": 64, "before_ms": 6.855, "after_ms": 6.749, "before_exps": 9336.3, "after_exps": 9483.3, "before_gbs": 24.38, "after_gbs": 24.76},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 1, "before_ms": 0.198, "after_ms": 0.185, "before_exps": 5053.1, "after_exps": 5396.7, "before_gbs": 13.19, "after_gbs": 14.09},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 4, "before_ms": 0.333, "after_ms": 0.324, "before_exps": 12008.4, "after_exps": 12349.5, "before_gbs": 31.36, "after_gbs": 32.25},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 16, "before_ms": 0.879, "after_ms": 0.854, "before_exps": 18202.5, "after_exps": 18735.4, "before_gbs": 47.53, "after_gbs": 48.92},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 32, "before_ms": 1.591, "after_ms": 1.500, "before_exps": 20115.7, "after_exps": 21330.5, "before_gbs": 52.53, "after_gbs": 55.70},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 64, "before_ms": 3.169, "after_ms": 2.990, "before_exps": 20198.2, "after_exps": 21405.4, "before_gbs": 52.74, "after_gbs": 55.89},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-E8M0", "batch": 64, "before_ms": 3.146, "after_ms": 2.924, "before_exps": 20344.6, "after_exps": 21887.1, "before_gbs": 53.12, "after_gbs": 57.15}
+  ],
+  "libwex_v41_wnr4_mx": [
+    {"mode": "Cold-NVMe Ver=ON Host-Scr", "batch": 1, "before_ms": 19.135, "after_ms": 17.322, "before_exps": 52.3, "after_exps": 57.7, "before_gbs": 0.98, "after_gbs": 1.09},
+    {"mode": "Cold-NVMe Ver=ON GPU-Dev", "batch": 1, "before_ms": 18.712, "after_ms": 17.007, "before_exps": 53.4, "after_exps": 58.8, "before_gbs": 1.00, "after_gbs": 1.11},
+    {"mode": "Hot-L2Pin Ver=OFF Host-Scr", "batch": 1, "before_ms": 0.845, "after_ms": 0.827, "before_exps": 1182.7, "after_exps": 1208.9, "before_gbs": 22.24, "after_gbs": 22.73},
+    {"mode": "Hot-L2Pin Ver=OFF Host-Scr", "batch": 32, "before_ms": 22.279, "after_ms": 21.728, "before_exps": 1436.3, "after_exps": 1472.7, "before_gbs": 27.00, "after_gbs": 27.69},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 1, "before_ms": 0.459, "after_ms": 0.442, "before_exps": 2180.5, "after_exps": 2260.4, "before_gbs": 41.00, "after_gbs": 42.50},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 8, "before_ms": 2.639, "after_ms": 2.456, "before_exps": 3031.8, "after_exps": 3257.5, "before_gbs": 57.00, "after_gbs": 61.24},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-Dev", "batch": 32, "before_ms": 10.091, "after_ms": 9.710, "before_exps": 3171.2, "after_exps": 3295.5, "before_gbs": 59.62, "after_gbs": 61.96},
+    {"mode": "Hot-L2Pin Ver=OFF GPU-E8M0", "batch": 16, "before_ms": 5.182, "after_ms": 4.697, "before_exps": 3087.8, "after_exps": 3406.2, "before_gbs": 58.05, "after_gbs": 64.04}
+  ],
+  "core_c_and_tools_ab": {
+    "expert_store_4t_hits_during_io_before_khits_s": 0.1,
+    "expert_store_4t_hits_during_io_after_mhits_s": 21.0,
+    "expert_store_8t_cold_dio_before_mbs": 5957.0,
+    "expert_store_8t_cold_dio_after_mbs": 10320.0,
+    "q38_wex_read2_256k_latency_delta_pct": -9.0,
+    "q38_wex_read2_8k_latency_delta_pct": -14.5,
+    "wnr4mx_pack_before_mbs": 38.3,
+    "wnr4mx_pack_after_mbs": 102.1,
+    "wnr4mx_verify_before_mbs": 51.3,
+    "wnr4mx_verify_after_mbs": 342.2
+  }
+}

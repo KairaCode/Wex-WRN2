@@ -111,6 +111,25 @@ static void wex_cuda_initialize(void) {
 }
 #endif
 
+/* Portable acquire/release atomic helpers (GCC, Clang, MSVC) for lock-free model lookup. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static inline int wex_atomic_load_acq(const int *p) {
+    LONG v = InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+    return (int)v;
+}
+static inline void wex_atomic_store_rel(int *p, int v) {
+    InterlockedExchange((volatile LONG *)p, (LONG)v);
+}
+#else
+static inline int wex_atomic_load_acq(const int *p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline void wex_atomic_store_rel(int *p, int v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+#endif
+
 /* WNR2 model registry: a few containers per process at most, never freed, so
  * a found pointer stays valid without holding the lock. */
 #define WEX_NR2_MAX_MODELS 16
@@ -126,7 +145,7 @@ static int wex_nr2_helper_ids[WEX_NR2_MAX_MODELS];   /* registered with the help
 
 int coli_wex_register_model(const unsigned char *blob, size_t bytes, uint32_t *id) {
     WexNr2Model probe;
-    int i, index = -1, result = 0;
+    int i, index = -1, added = 0, result = 0;
     if (wex_nr2_model_open(blob, bytes, &probe)) return -1;
     pthread_mutex_lock(&wex_nr2_mutex);
     for (i = 0; i < wex_nr2_model_count; i++)
@@ -145,7 +164,7 @@ int coli_wex_register_model(const unsigned char *blob, size_t bytes, uint32_t *i
             else {
                 if (wexf_cpu_simd() && (wex_fast_models[index] = (WexFastModel *)malloc(sizeof(WexFastModel))))
                     wex_fast_model_init(wex_fast_models[index], &wex_nr2_models[index]);
-                wex_nr2_model_count++;
+                added = 1;
             }
         }
     }
@@ -153,28 +172,27 @@ int coli_wex_register_model(const unsigned char *blob, size_t bytes, uint32_t *i
     if (!result) {
         pthread_once(&wex_cuda_once, wex_cuda_initialize);
         if (wex_cuda_model_fn && !wex_nr2_helper_ids[index])
-            wex_nr2_helper_ids[index] = !wex_cuda_model_fn(wex_nr2_models[index].blob, bytes);
+            wex_atomic_store_rel(&wex_nr2_helper_ids[index], !wex_cuda_model_fn(wex_nr2_models[index].blob, bytes));
     }
 #endif
+    if (added && !result) wex_atomic_store_rel(&wex_nr2_model_count, index + 1);
     pthread_mutex_unlock(&wex_nr2_mutex);
     if (!result && id) *id = probe.id;
     return result;
 }
 
 static const WexNr2Model *wex_nr2_find(uint32_t id, int *in_helper) {
-    const WexNr2Model *found = NULL;
-    int i;
-    pthread_mutex_lock(&wex_nr2_mutex);
-    for (i = 0; i < wex_nr2_model_count; i++)
+    int i, count = wex_atomic_load_acq(&wex_nr2_model_count);
+    for (i = 0; i < count; i++)
         if (wex_nr2_models[i].id == id) {
-            found = &wex_nr2_models[i];
 #ifdef _WIN32
-            if (in_helper) *in_helper = wex_nr2_helper_ids[i];
+            if (in_helper) *in_helper = wex_atomic_load_acq(&wex_nr2_helper_ids[i]);
+#else
+            (void)in_helper;
 #endif
-            break;
+            return &wex_nr2_models[i];
         }
-    pthread_mutex_unlock(&wex_nr2_mutex);
-    return found;
+    return NULL;
 }
 
 int coli_wex_cuda_nr2_available(void) {

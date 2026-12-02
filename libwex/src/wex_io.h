@@ -80,10 +80,21 @@ void wex_io_close(wex_io_t *io);
 
 /* ---- Streaming chunked SHA-256 verifier (wex_verify.c) --------------------- */
 typedef struct wex_sha_batch wex_sha_batch_t;
+typedef struct wex_sha_pool  wex_sha_pool_t;
+
+/* Optional reusable worker pool owned by a store (avoids per-batch thread spawn/join
+ * overhead while remaining 100% FreeLibrary/dlclose safe on store teardown). */
+wex_sha_pool_t  *wex_sha_pool_create(int workers);
+void             wex_sha_pool_destroy(wex_sha_pool_t *pool);
 
 /* Create a batch verifier for n items; expected_sha[i] may be NULL (skip verify)
  * or point to the 32-byte expected SHA-256 digest of item i. */
 wex_sha_batch_t *wex_sha_batch_begin(int n, const uint8_t *const *expected_sha, int workers);
+
+/* Same as wex_sha_batch_begin, reusing `pool`'s worker threads & buffers when idle
+ * (falls back seamlessly to a private batch if `pool` is NULL or concurrently busy). */
+wex_sha_batch_t *wex_sha_batch_begin_pooled(wex_sha_pool_t *pool, int n,
+                                            const uint8_t *const *expected_sha);
 
 /* Feed chunk [chunk_off, chunk_off + chunk_len) for item req_idx (called from I/O
  * thread as chunks land; queues async incremental SHA-256 on worker threads). */

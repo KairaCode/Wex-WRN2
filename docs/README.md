@@ -18,12 +18,12 @@ Two things have names here, and they are numbered separately.
 
 So "WNR3" and "WNR4" name record codecs, and "a WNR4 container" means a WEX4 file whose records use codec 8. The complete table of containers, codecs, magics and flags is in the root [README](../README.md), section "Format family". The repository name spells the older codec "WRN2"; every constant and page says WNR2.
 
-Summary of 2026-11-26; the page of record for what runs is [STATUS.md](../STATUS.md):
+Summary of 2026-12-02; the page of record for what runs is [STATUS.md](../STATUS.md):
 
 | Model | Container | Record codec | Drives / status |
 |---|---|---|---|
 | DeepSeek V4.1 REAP-192 | WEX4, root pinned | WNR3-CZ (codec 5, 123.31 GB) / WNR4-MX (codec 8, 122.87 GB, 0.851) | U: with a full mirror on C: (38/62 split); WNR4-MX decode wired in engine (feature 64) |
-| Qwen3.8-Flash-Next, MXFP4 experts | WEX4 | RAW (codec 0, 64.25 GB) / WNR4-MX (codec 8, 56.85 GB, 0.886) | U: with a full mirror on C: |
+| Qwen3.8-Flash-Next, MXFP4 experts | WEX4 | RAW (codec 0, 64.25 GB) / WNR4-MX (`G=32` `pb=5` `required=0x4`, 56.33 GB, 0.8767; pre-bit `G=8` 56.85 GB) | U: with a full mirror on C:; `G=32` v2 verified 24,576/24,576 byte-exact (`366.5 GB/s` RTX 5090 kernel) |
 | Qwen3.8-Flash-Next, INT4-g64 experts | WEX4 | WNR4-I4 (codec 8 kind 3: `G=4` prod 53.96 GB / 0.7935; `G=32` archive 53.29 GB / 0.7836) | production in `qwen38` engine (feature 128, `G=4`); verified 24,576/24,576 byte-exact; Go/Rust/C/CUDA decoders |
 | Qwen3.8-Flash-Next, UD-IQ1_M (2-bit GGUF) | WEX4 | WNR4-GG (codec 8 kind 2, 33.38 GB, 0.957 of RAW) | built and verified 24,576/24,576 byte-exact; Go/Rust/C/CUDA decoders |
 
@@ -39,11 +39,12 @@ Summary of 2026-11-26; the page of record for what runs is [STATUS.md](../STATUS
 
 - WEX4 container: [WEX4-SPEC.md](WEX4-SPEC.md), sections 3 to 6 (layout, header page, index, validation) and 17 (conformance, with the vectors in [wex4/vectors/](../wex4/vectors/README.md)). Reference code: `c/wex4.h` and the independent Python reader in [wex4/](../wex4/README.md). Written from these pages alone, each with its list of what the pages left open: a reader and a writer in Go, [impl/go-wex4/](../impl/go-wex4/README.md) and its [SPEC-NOTES.md](../impl/go-wex4/SPEC-NOTES.md); a reader in Rust, [impl/rust-wex4/](../impl/rust-wex4/README.md) and its [SPEC-NOTES.md](../impl/rust-wex4/SPEC-NOTES.md).
 - WNR3 record: [WNR3-SPEC.md](WNR3-SPEC.md), sections 2 to 4, after the errata at its top (where they differ, the errata and the code win), and section 12 (conformance: what else to read, the checks of a decoder in order, the vector of each).
+- WNR4 record (codec 8, kinds MX, NV, GG, I4): [WNR4-SPEC.md](WNR4-SPEC.md), sections 1 to 6 (normative) and 7 (decoders), alongside [WEX4-SPEC.md](WEX4-SPEC.md) section 7.3. Reference code: `wnr4/`.
 - WEX1 / WEX2 / WEX3 header and entry table, WNR2 record, WNM2 model, helper API: [WNR2-REFERENCE.md](WNR2-REFERENCE.md), sections 5 to 10. Reference code: `c/wex_format.h`, `c/wex_neural_rans.h`.
 
 **...check a result.** Start from the number in [BENCHMARKS.md](BENCHMARKS.md): a row or paragraph names its dated report or its run where the repository has one; the rows that have none are listed in its section "Where the numbers come from". The report is in the table below; the scripts and raw output of the run are in [research/README.md](../research/README.md), which gives the verdict and the entry file of every run. How numbers are stated here (pairs, conditions, what was not run): [CONTRIBUTING.md](../CONTRIBUTING.md), section 5.
 
-**...know what runs today.** [STATUS.md](../STATUS.md): the two production containers with their roots, drives, switches and builds, what is in the engine but switched off, and what was not verified.
+**...know what runs today.** [STATUS.md](../STATUS.md): the active production containers and profiles (V4.1 MXFP4, Qwen3.8 MXFP4, Qwen3.8 INT4-g64 WNR4-I4) with their roots, drives, switches and builds, what is in the engine but switched off, and what was not verified.
 
 **...read the history.** [CHANGELOG.md](../CHANGELOG.md) for the format changes by date, then the dated reports below, newest first. The record of the WNR2 period (2026-10-20 to 2026-11-10: decisions, disk tables, measurements, timeline) is [reports/wnr2-history-20261110.md](reports/wnr2-history-20261110.md).
 
@@ -58,7 +59,7 @@ Summary of 2026-11-26; the page of record for what runs is [STATUS.md](../STATUS
 | [README.md](README.md) | EN | index | current | Which page do I need? |
 | [GLOSSARY.md](GLOSSARY.md) | EN | reference | current | What does this word mean, and which file defines it? |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | EN | overview | current | How do the pieces fit together, where does a record go from the checkpoint to the GPU, and what is not in this repository? |
-| [BENCHMARKS.md](BENCHMARKS.md) | EN | measurements | current: every table, updated 2026-11-27 (including WNR4-I4 CUDA v2, `G=4` production & `qwen38` feature 128; the I4 GPU columns are the tracked rerun of 2026-11-27, the I4 end-to-end and engine figures are labelled as reported without a log) | What was measured, under which conditions, how many runs stand behind it, and where is the raw output? |
+| [BENCHMARKS.md](BENCHMARKS.md) | EN | measurements | current: every table, updated 2026-12-02 (including safetensors vs WEX4 disk latency, real Qwen3.8 MX `G=32` v2 `366.5 GB/s`, multi-GPU `sm_61`/`sm_86`/`sm_120`, tracked `libwex` Single-NVMe + L2 A/B, core C I/O, and lossless MoE graph accelerations) | What was measured, under which conditions, how many runs stand behind it, and where is the raw output? |
 | [COLIBRI-INTEGRATION.md](COLIBRI-INTEGRATION.md) | EN | guide | current: WEX4 with RAW or WNR3 records | What do I copy and build, how do I make, verify and pin a container, which variables does the engine read, and what does an error line mean? |
 | [HELP-WANTED.md](HELP-WANTED.md) | EN | task list | current | What can an outside contributor pick up, and how is each task known to be done? |
 | [WEX4-SPEC.md](WEX4-SPEC.md) | EN | spec | current: format version 4.0 (extended on 2026-11-27 by required feature bit 2, section 10), in production | What are the bytes of a WEX4 file, how is it validated and hashed, and how is a WEX1 or WNR3 container upgraded in place? |
@@ -97,14 +98,14 @@ Each is a summary of the root [README](../README.md), about the size of its Ital
 
 | File | Lang. | Kind | State | Question it answers |
 |---|---|---|---|---|
-| [README.es.md](i18n/README.es.md) | ES | translation | follows the README of 2026-11-26 | What is WEX, what runs today, how do I try it, and where do I start? |
-| [README.fr.md](i18n/README.fr.md) | FR | translation | follows the README of 2026-11-26 | the same |
-| [README.de.md](i18n/README.de.md) | DE | translation | follows the README of 2026-11-26 | the same |
-| [README.zh-CN.md](i18n/README.zh-CN.md) | ZH | translation | follows the README of 2026-11-26 | the same |
+| [README.es.md](i18n/README.es.md) | ES | translation | follows the README of 2026-12-02 | What is WEX, what runs today, how do I try it, and where do I start? |
+| [README.fr.md](i18n/README.fr.md) | FR | translation | follows the README of 2026-12-02 | the same |
+| [README.de.md](i18n/README.de.md) | DE | translation | follows the README of 2026-12-02 | the same |
+| [README.zh-CN.md](i18n/README.zh-CN.md) | ZH | translation | follows the README of 2026-12-02 | the same |
 
 ## Outside `docs/`
 
 - What runs, measurements, sync state: [STATUS.md](../STATUS.md). Format changes by date: [CHANGELOG.md](../CHANGELOG.md). Rules for changing this repository: [CONTRIBUTING.md](../CONTRIBUTING.md).
 - The library over the formats, with its own build, tests, command line and adapters: [libwex/README.md](../libwex/README.md) (C99, ABI v1; added 2026-11-27).
-- Research runs, one row each: [research/README.md](../research/README.md). The studies and reviews behind WEX4 sit next to its code: [wex4/README.md](../wex4/README.md). The WNR4 runs: [research/wnr4-20261121](../research/wnr4-20261121/README.md) (kinds MX and NV, behind the WNR4 report) [research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md) (kind GG), [research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md) (kind I4), [research/wnr4-swar-scales-20261127](../research/wnr4-swar-scales-20261127/README.md) (two MXFP4 prototypes) and [research/wnr4-gpu-rerun-20261127](../research/wnr4-gpu-rerun-20261127/README.md) (the tracked logs of the v2 CUDA kernels).
+- Research runs, one row each: [research/README.md](../research/README.md). The studies and reviews behind WEX4 sit next to its code: [wex4/README.md](../wex4/README.md). Recent runs: [research/moe-graph-accel-20261202](../research/moe-graph-accel-20261202/README.md) (four 100%-lossless graph-guided MoE accelerations), [research/libwex-wnr4-20261202](../research/libwex-wnr4-20261202/README.md) (`libwex` Single-NVMe + L2 A/B, real Qwen3.8 MX `G=32` v2, multi-GPU `sm_61`/`sm_86`/`sm_120`, core C I/O), [research/disk-latency-safetensors-20261129](../research/disk-latency-safetensors-20261129/README.md) (same-drive U: safetensors vs WEX4), [research/wnr4-gpu-rerun-20261127](../research/wnr4-gpu-rerun-20261127/README.md) (v2 CUDA kernels), [research/wnr4-swar-scales-20261127](../research/wnr4-swar-scales-20261127/README.md), [research/wnr4-i4-20261122](../research/wnr4-i4-20261122/README.md), [research/wnr4-gg-20261121](../research/wnr4-gg-20261121/README.md), and [research/wnr4-20261121](../research/wnr4-20261121/README.md).
 - The draft that preceded the WNR3 specification is `research/wnr3-20261107/team4/spec-update/WNR3-DRAFT-v2.1.md`. It describes a model blob, a 64-byte record header and coded stream lengths that were **not** adopted (WNR3-SPEC.md, section 0): do not implement from it.

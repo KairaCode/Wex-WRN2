@@ -326,7 +326,7 @@ int main(int argc, char **argv) {
                gr.recs.size(), gr.G, (double)enc_sum / (double)raw_sum);
     }
     /* the helper */
-    REQ(wnr4_cuda_abi() == 5u);
+    REQ(wnr4_cuda_abi() == 6u);
     uint32_t id = 7;
     REQ(wnr4_cuda_gg_register_model(blob.data(), blob.size(), 0, &id) == 0 && id == model.id);
     id = 7;

@@ -129,7 +129,7 @@ static inline int wex_u8_cas(uint8_t *p, uint8_t expected, uint8_t desired) {
 #define LIBWEX_STATE_VERIFIED   1u
 #define LIBWEX_STATE_REFUSED    2u
 
-#define LIBWEX_SCRATCH_MAX_SLOTS 48u
+#define LIBWEX_SCRATCH_MAX_SLOTS 64u
 #define LIBWEX_STACK_BATCH       64
 #define LIBWEX_PF_Q_CAP          1024u
 #define LIBWEX_PF_BATCH          8
@@ -789,6 +789,7 @@ struct wex_store {
     uint32_t            experts;
     uint32_t           *expert_to_rec;      /* [layers * experts], UINT32_MAX = absent */
     uint8_t            *rec_codec_kind;     /* [records] wex_codec_kind_t */
+    WexEntry           *expert_entries;     /* [records] pre-cached WexEntry for EXPERT records (or NULL) */
     uint32_t            primary_codec_kind;
 
     uint32_t            verified_root;
@@ -827,6 +828,10 @@ struct wex_store {
     /* L2 Compressed-RAM sharded LRU cache */
     wex_cache_t        *l2;
 
+    /* Lazy persistent SHA-256 verification worker pool (destroyed in wex_close) */
+    wex_s_lock_t        sha_pool_lock;
+    wex_sha_pool_t     *sha_pool;
+
     /* Background prefetch worker (lazy-started on first wex_prefetch) */
     wex_s_lock_t        pf_lock;
     wex_s_cond_t        pf_cond;
@@ -843,16 +848,49 @@ struct wex_store {
     wex_stats_t         stats;
 };
 
-/* ---- Scratch pool helpers ------------------------------------------------ */
+/* ---- Scratch pool & persistent SHA pool helpers -------------------------- */
+
+static wex_sha_pool_t *wex_get_sha_pool(wex_store_t *s) {
+#if defined(__GNUC__) || defined(__clang__)
+    wex_sha_pool_t *p = __atomic_load_n(&s->sha_pool, __ATOMIC_ACQUIRE);
+#else
+    wex_sha_pool_t *p = NULL;
+#endif
+    if (p) return p;
+    wex_s_lock(&s->sha_pool_lock);
+    if (!s->sha_pool) {
+        wex_sha_pool_t *created = wex_sha_pool_create(0);
+#if defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(&s->sha_pool, created, __ATOMIC_RELEASE);
+#else
+        s->sha_pool = created;
+#endif
+    }
+    p = s->sha_pool;
+    wex_s_unlock(&s->sha_pool_lock);
+    return p;
+}
+
+static inline uint32_t wex_ctz64(uint64_t m) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(m);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, m);
+    return (uint32_t)idx;
+#else
+    uint32_t idx = 0;
+    while (((m >> idx) & 1ULL) == 0ULL) idx++;
+    return idx;
+#endif
+}
 
 static uint8_t *wex_scratch_acquire(wex_store_t *s, size_t need_bytes, int *slot_out) {
     *slot_out = -1;
     if (s->scratch_arena && need_bytes <= s->scratch_slot_bytes) {
         wex_s_lock(&s->scratch_lock);
         if (s->scratch_free_mask) {
-            uint64_t m = s->scratch_free_mask;
-            uint32_t idx = 0;
-            while (((m >> idx) & 1ULL) == 0ULL) idx++;
+            uint32_t idx = wex_ctz64(s->scratch_free_mask);
             s->scratch_free_mask &= ~(1ULL << idx);
             wex_s_unlock(&s->scratch_lock);
             *slot_out = (int)idx;
@@ -1054,7 +1092,7 @@ static void wex_prefetch_run_batch(wex_store_t *s, const uint32_t *recs, int n,
     if (!m) return;
 
     {
-        wex_sha_batch_t *sha = any_sha ? wex_sha_batch_begin(m, expected_sha, 0) : NULL;
+        wex_sha_batch_t *sha = any_sha ? wex_sha_batch_begin_pooled(wex_get_sha_pool(s), m, expected_sha) : NULL;
         wex_io_sha_ctx_t sctx = { sha, fed_done };
         t0 = wex_io_now_s();
         (void)wex_io_read_batch(s->io, reqs, m, sha ? wex_io_chunk_bridge : NULL, NULL,
@@ -1199,7 +1237,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
     int              *sha_ok   = sha_ok_stk;
     int               heap_alloc = 0;
 
-    int i, n_miss = 0, any_sha = 0, failed = 0;
+    int i, n_miss = 0, any_sha = 0, failed = 0, remaining = 0;
     uint64_t st_l2 = 0, st_disk = 0, st_gpu = 0, st_cpu = 0;
     uint64_t st_pf_hits = 0, st_refused = 0, st_disk_bytes = 0, st_dec_bytes = 0;
     double   io_s = 0.0, ver_s = 0.0, dec_s = 0.0;
@@ -1250,7 +1288,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
         items[i].codec_kind = s->rec_codec_kind[rec_idx];
         wex4_get_record(&s->view, rec_idx, &items[i].rec);
 
-        if (wex_u8_load(&s->verify_state[rec_idx]) == LIBWEX_STATE_REFUSED) {
+        if (s->verify_on && wex_u8_load(&s->verify_state[rec_idx]) == LIBWEX_STATE_REFUSED) {
             items[i].status = WEX_E_REFUSED;
             st_refused++;
             continue;
@@ -1292,7 +1330,9 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                 items[i].rec_buf   = cbuf;
                 items[i].status    = WEX_OK;
                 st_l2++;
-                if (wex_u8_xchg(&s->prefetched_flag[rec_idx], 0u) == 1u) {
+                remaining++;
+                if (s->pf_started && wex_u8_load(&s->prefetched_flag[rec_idx]) == 1u &&
+                    wex_u8_xchg(&s->prefetched_flag[rec_idx], 0u) == 1u) {
                     st_pf_hits++;
                 }
                 continue;
@@ -1309,9 +1349,10 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
         }
         items[i].rec_buf = items[i].scratch_buf;
         items[i].status  = WEX_OK;
+        remaining++;
 
         {
-            uint8_t vst = wex_u8_load(&s->verify_state[rec_idx]);
+            uint8_t vst = s->verify_on ? wex_u8_load(&s->verify_state[rec_idx]) : LIBWEX_STATE_VERIFIED;
             int need_sha = (s->verify_on && vst == LIBWEX_STATE_UNVERIFIED) ? 1 : 0;
             io_reqs[n_miss].file_offset   = items[i].rec.offset;
             io_reqs[n_miss].length        = items[i].rec.stored;
@@ -1329,9 +1370,16 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
         }
     }
 
-    /* 2. Batched async disk I/O + overlapped streaming 2 MiB SHA-256 verification */
+    /* 2. Batched async disk I/O + overlapped streaming SHA-256 verification */
     if (n_miss > 0) {
-        wex_sha_batch_t *sha = any_sha ? wex_sha_batch_begin(n_miss, sha_exp, 0) : NULL;
+        if (any_sha && n_miss <= 2) {
+            /* Use fine-grained 512 KiB streaming chunks on tiny waves so SHA-256
+             * overlaps NVMe I/O even for 2-4 MiB single-expert records. */
+            for (i = 0; i < n_miss; i++) {
+                if (io_reqs[i].stream_chunks == 1) io_reqs[i].stream_chunks = 2;
+            }
+        }
+        wex_sha_batch_t *sha = any_sha ? wex_sha_batch_begin_pooled(wex_get_sha_pool(s), n_miss, sha_exp) : NULL;
         wex_io_sha_ctx_t sctx = { sha, fed_done };
         double t0 = wex_io_now_s();
         (void)wex_io_read_batch(s->io, io_reqs, n_miss,
@@ -1353,6 +1401,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
             uint32_t r = items[idx].rec_idx;
             if (io_reqs[i].status != 0) {
                 items[idx].status = WEX_E_IO;
+                remaining--;
                 continue;
             }
             st_disk++;
@@ -1362,12 +1411,14 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                     wex_u8_store(&s->verify_state[r], LIBWEX_STATE_REFUSED);
                     items[idx].status = WEX_E_HASH;
                     st_refused++;
+                    remaining--;
                     continue;
                 }
                 if (!wex_u8_cas(&s->verify_state[r], LIBWEX_STATE_UNVERIFIED, LIBWEX_STATE_VERIFIED)) {
                     if (wex_u8_load(&s->verify_state[r]) == LIBWEX_STATE_REFUSED) {
                         items[idx].status = WEX_E_REFUSED;
                         st_refused++;
+                        remaining--;
                         continue;
                     }
                 }
@@ -1376,15 +1427,15 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
     }
 
     /* 3. Decode: GPU backend (batched by codec family) -> CPU fallback */
-    {
+    if (remaining > 0) {
         double t_dec0 = wex_io_now_s();
         const wex_dev_ops_t *ops = s->dev_ops;
         int scratch_dst = (flags & WEX_FETCH_SCRATCH) ? 1 : 0;
         int expand_e8m0 = (flags & WEX_FETCH_EXPAND_E8M0_F32) ? 1 : 0;
 
-        /* 3a. GPU Expert batch (WNR3, WNR4-MX, WNR4-NV; plus RAW EXPERT on device fetch) */
-        if (ops && ((is_device && ops->decode_expert_device) ||
-                    (!is_device && ops->decode_expert_host))) {
+        /* 3a. GPU Expert batch (WNR3, WNR4-MX, WNR4-NV) */
+        if (remaining > 0 && ops && ((is_device && ops->decode_expert_device) ||
+                                     (!is_device && ops->decode_expert_host))) {
             int exp_map_stk[LIBWEX_STACK_BATCH];
             WexEntry exp_ent_stk[LIBWEX_STACK_BATCH];
             const WexEntry *exp_ent_ptr_stk[LIBWEX_STACK_BATCH];
@@ -1407,7 +1458,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
             if (n > LIBWEX_STACK_BATCH) {
                 exp_heap = 1;
                 exp_map     = (int *)malloc((size_t)n * sizeof(*exp_map));
-                exp_ent     = (WexEntry *)malloc((size_t)n * sizeof(*exp_ent));
+                exp_ent     = s->expert_entries ? NULL : (WexEntry *)malloc((size_t)n * sizeof(*exp_ent));
                 exp_ent_ptr = (const WexEntry **)malloc((size_t)n * sizeof(*exp_ent_ptr));
                 exp_rec     = (const uint8_t **)malloc((size_t)n * sizeof(*exp_rec));
                 exp_dst     = (uint8_t **)malloc((size_t)n * sizeof(*exp_dst));
@@ -1416,10 +1467,11 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                 exp_st      = (int *)malloc((size_t)n * sizeof(*exp_st));
             }
 
-            if (exp_map && exp_ent && exp_ent_ptr && exp_rec && exp_dst && exp_sc && exp_wt && exp_st) {
+            if (exp_map && (s->expert_entries || exp_ent) && exp_ent_ptr && exp_rec && exp_dst && exp_sc && exp_wt && exp_st) {
                 for (i = 0; i < n; i++) {
                     uint32_t ck;
                     const wex_model_slot_t *ms = NULL;
+                    const WexEntry *ent_ptr = NULL;
                     if (items[i].status != WEX_OK || items[i].decoded) continue;
                     ck = items[i].codec_kind;
                     if (ck == WEX_CODEC_WNR3) {
@@ -1434,6 +1486,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
 
                     if (!items[i].rec.blob || items[i].rec.blob > s->num_blobs) {
                         items[i].status = WEX_E_DECODE;
+                        remaining--;
                         continue;
                     }
                     ms = &s->models[items[i].rec.blob - 1u];
@@ -1446,6 +1499,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                             !(items[i].rec_buf[27] & WEX_NR3_FLAG_CZ) !=
                             !(items[i].rec.flags & WEX4_REC_VALUE_EXACT)) {
                             items[i].status = WEX_E_DECODE;
+                            remaining--;
                             continue;
                         }
                     } else {
@@ -1458,17 +1512,24 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                             ((items[i].rec.flags & WEX4_REC_VALUE_EXACT) &&
                              !(items[i].rec_buf[13] & WNR4_FLAG_CZ))) {
                             items[i].status = WEX_E_DECODE;
+                            remaining--;
                             continue;
                         }
                     }
 
-                    if (wex_store_expert_entry(&s->view, items[i].rec_idx, &exp_ent[cnt], NULL, NULL) != 0) {
-                        items[i].status = WEX_E_DECODE;
-                        continue;
+                    if (s->expert_entries && s->expert_entries[items[i].rec_idx].scale_bytes > 0u) {
+                        ent_ptr = &s->expert_entries[items[i].rec_idx];
+                    } else {
+                        if (!exp_ent || wex_store_expert_entry(&s->view, items[i].rec_idx, &exp_ent[cnt], NULL, NULL) != 0) {
+                            items[i].status = WEX_E_DECODE;
+                            remaining--;
+                            continue;
+                        }
+                        exp_ent[cnt].flags = ck;
+                        ent_ptr = &exp_ent[cnt];
                     }
-                    exp_ent[cnt].flags = ck;
                     exp_map[cnt]     = i;
-                    exp_ent_ptr[cnt] = &exp_ent[cnt];
+                    exp_ent_ptr[cnt] = ent_ptr;
                     exp_rec[cnt]     = items[i].rec_buf;
                     if (!is_device) {
                         exp_dst[cnt] = (uint8_t *)dst_slabs[i];
@@ -1501,13 +1562,29 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                             items[idx].decoded = 1;
                             st_gpu++;
                             st_dec_bytes += items[idx].rec.decoded;
+                            remaining--;
                         } else if (exp_st[k] < 0) {
                             items[idx].status = WEX_E_DECODE;
+                            remaining--;
                         } else {
                             /* Transient CUDA failure: CPU fallback on host, WEX_E_DEVICE on device */
-                            if (is_device) items[idx].status = WEX_E_DEVICE;
-                            else items[idx].need_cpu = 1;
+                            if (is_device) {
+                                items[idx].status = WEX_E_DEVICE;
+                                remaining--;
+                            } else {
+                                items[idx].need_cpu = 1;
+                            }
                         }
+                    }
+                }
+            } else if (is_device) {
+                for (i = 0; i < n; i++) {
+                    if (items[i].status == WEX_OK && !items[i].decoded &&
+                        (items[i].codec_kind == WEX_CODEC_WNR3 ||
+                         items[i].codec_kind == WEX_CODEC_WNR4_MX ||
+                         items[i].codec_kind == WEX_CODEC_WNR4_NV)) {
+                        items[i].status = WEX_E_OOM;
+                        remaining--;
                     }
                 }
             }
@@ -1518,7 +1595,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
         }
 
         /* 3b. GPU WNR4-I4 batch (grouped by identical geometry; G <= 64 only on CUDA) */
-        if (ops && (ops->caps & WEX_DEV_CAP_WNR4_I4) && ops->decode_i4_batch) {
+        if (remaining > 0 && ops && (ops->caps & WEX_DEV_CAP_WNR4_I4) && ops->decode_i4_batch) {
             uint8_t visited_stk[LIBWEX_STACK_BATCH];
             uint8_t *visited = (n > LIBWEX_STACK_BATCH) ? (uint8_t *)calloc((size_t)n, 1) : visited_stk;
             if (visited) {
@@ -1632,11 +1709,17 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                                         items[idx].decoded = 1;
                                         st_gpu++;
                                         st_dec_bytes += items[idx].rec.decoded;
+                                        remaining--;
                                     } else if (grp_st[k] < 0) {
                                         items[idx].status = WEX_E_DECODE;
+                                        remaining--;
                                     } else {
-                                        if (is_device) items[idx].status = WEX_E_DEVICE;
-                                        else items[idx].need_cpu = 1;
+                                        if (is_device) {
+                                            items[idx].status = WEX_E_DEVICE;
+                                            remaining--;
+                                        } else {
+                                            items[idx].need_cpu = 1;
+                                        }
                                     }
                                 }
                             }
@@ -1652,7 +1735,7 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
         }
 
         /* 3c. GPU WNR4-GG batch */
-        if (ops && (ops->caps & WEX_DEV_CAP_WNR4_GG) && ops->decode_gg_batch) {
+        if (remaining > 0 && ops && (ops->caps & WEX_DEV_CAP_WNR4_GG) && ops->decode_gg_batch) {
             int gg_map_stk[LIBWEX_STACK_BATCH];
             wex_dev_gg_geo_t gg_geo_stk[LIBWEX_STACK_BATCH];
             const uint8_t *gg_rec_stk[LIBWEX_STACK_BATCH];
@@ -1723,11 +1806,17 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
                             items[idx].decoded = 1;
                             st_gpu++;
                             st_dec_bytes += items[idx].rec.decoded;
+                            remaining--;
                         } else if (gg_st[k] < 0) {
                             items[idx].status = WEX_E_DECODE;
+                            remaining--;
                         } else {
-                            if (is_device) items[idx].status = WEX_E_DEVICE;
-                            else items[idx].need_cpu = 1;
+                            if (is_device) {
+                                items[idx].status = WEX_E_DEVICE;
+                                remaining--;
+                            } else {
+                                items[idx].need_cpu = 1;
+                            }
                         }
                     }
                 }
@@ -1739,20 +1828,22 @@ static int wex_fetch_impl(wex_store_t *s, int layer, const int *eids, int n,
         }
 
         /* 3d. CPU decode for all remaining host items (or mark unsupported on device) */
-        for (i = 0; i < n; i++) {
-            if (items[i].status != WEX_OK || items[i].decoded) continue;
-            if (is_device) {
-                items[i].status = WEX_E_UNSUPPORTED;
-                continue;
-            }
-            items[i].status = wex_cpu_decode_one(s, items[i].rec_idx, &items[i].rec,
-                                                 items[i].codec_kind, items[i].rec_buf,
-                                                 (uint8_t *)dst_slabs[i], scratch_dst,
-                                                 s->cpu_threads);
-            if (items[i].status == WEX_OK) {
-                items[i].decoded = 1;
-                st_cpu++;
-                st_dec_bytes += items[i].rec.decoded;
+        if (remaining > 0) {
+            for (i = 0; i < n; i++) {
+                if (items[i].status != WEX_OK || items[i].decoded) continue;
+                if (is_device) {
+                    items[i].status = WEX_E_UNSUPPORTED;
+                    continue;
+                }
+                items[i].status = wex_cpu_decode_one(s, items[i].rec_idx, &items[i].rec,
+                                                     items[i].codec_kind, items[i].rec_buf,
+                                                     (uint8_t *)dst_slabs[i], scratch_dst,
+                                                     s->cpu_threads);
+                if (items[i].status == WEX_OK) {
+                    items[i].decoded = 1;
+                    st_cpu++;
+                    st_dec_bytes += items[i].rec.decoded;
+                }
             }
         }
         dec_s = wex_io_now_s() - t_dec0;
@@ -1843,6 +1934,7 @@ WEX_API wex_store_t *wex_open(const char *path, const wex_open_opts_t *opts,
         return NULL;
     }
     wex_s_lock_init(&s->scratch_lock);
+    wex_s_lock_init(&s->sha_pool_lock);
     wex_s_lock_init(&s->pf_lock);
     wex_s_cond_init(&s->pf_cond);
     wex_s_lock_init(&s->stats_lock);
@@ -2074,6 +2166,8 @@ WEX_API wex_store_t *wex_open(const char *path, const wex_open_opts_t *opts,
             goto fail;
         }
         memset(s->expert_to_rec, 0xff, grid_n * sizeof(uint32_t));
+        /* Pre-cache WexEntry descriptors for zero-parse hot-path GPU & layout fetches */
+        s->expert_entries = (WexEntry *)calloc(h.records, sizeof(WexEntry));
         for (r = 0; r < h.records; r++) {
             Wex4Record rec;
             wex4_get_record(&s->view, r, &rec);
@@ -2081,6 +2175,10 @@ WEX_API wex_store_t *wex_open(const char *path, const wex_open_opts_t *opts,
                 uint32_t l = rec.owner >> 16;
                 uint32_t e = rec.owner & 0xffffu;
                 s->expert_to_rec[(size_t)l * h.experts + e] = r;
+                if (s->expert_entries &&
+                    wex_store_expert_entry(&s->view, r, &s->expert_entries[r], NULL, NULL) == 0) {
+                    s->expert_entries[r].flags = s->rec_codec_kind[r];
+                }
             }
         }
     } else if (h.records > 0) {
@@ -2295,16 +2393,22 @@ WEX_API int wex_record_layout(const wex_store_t *s, int layer, int eid,
     }
 
     if ((rec.flags & WEX4_REC_EXPERT) && rec.tensor_count == 6u) {
-        WexEntry e;
-        if (wex_store_expert_entry(&s->view, rec_idx, &e, NULL, NULL) == 0) {
+        WexEntry e_local;
+        const WexEntry *ep = NULL;
+        if (s->expert_entries && s->expert_entries[rec_idx].scale_bytes > 0u) {
+            ep = &s->expert_entries[rec_idx];
+        } else if (wex_store_expert_entry(&s->view, rec_idx, &e_local, NULL, NULL) == 0) {
+            ep = &e_local;
+        }
+        if (ep) {
             uint32_t m;
             for (m = 0; m < 3u; m++) {
-                out->scale_offsets[m]    = e.scale_offsets[m];
-                out->weight_offsets[m]   = e.weight_offsets[m];
-                out->scale_shapes[m][0]  = e.scale_shapes[m][0];
-                out->scale_shapes[m][1]  = e.scale_shapes[m][1];
-                out->weight_shapes[m][0] = e.weight_shapes[m][0];
-                out->weight_shapes[m][1] = e.weight_shapes[m][1];
+                out->scale_offsets[m]    = ep->scale_offsets[m];
+                out->weight_offsets[m]   = ep->weight_offsets[m];
+                out->scale_shapes[m][0]  = ep->scale_shapes[m][0];
+                out->scale_shapes[m][1]  = ep->scale_shapes[m][1];
+                out->weight_shapes[m][0] = ep->weight_shapes[m][0];
+                out->weight_shapes[m][1] = ep->weight_shapes[m][1];
             }
         }
     }
@@ -2382,19 +2486,31 @@ WEX_API void wex_close(wex_store_t *s) {
     uint32_t b;
     if (!s) return;
 
-    /* 1. Stop & join prefetch worker before freeing cache or I/O */
-    if (s->pf_started) {
+    /* 1. Stop & join prefetch worker before freeing cache, SHA pool, or I/O */
+    {
+        int need_join = 0;
         wex_s_lock(&s->pf_lock);
         s->pf_stop = 1;
-        wex_s_cond_broadcast(&s->pf_cond);
+        if (s->pf_started) {
+            need_join = 1;
+            wex_s_cond_broadcast(&s->pf_cond);
+        }
         wex_s_unlock(&s->pf_lock);
+        if (need_join) {
 #ifdef _WIN32
-        WaitForSingleObject(s->pf_thread, INFINITE);
-        CloseHandle(s->pf_thread);
+            WaitForSingleObject(s->pf_thread, INFINITE);
+            CloseHandle(s->pf_thread);
 #else
-        pthread_join(s->pf_thread, NULL);
+            pthread_join(s->pf_thread, NULL);
 #endif
-        s->pf_started = 0;
+            s->pf_started = 0;
+        }
+    }
+
+    /* 1b. Destroy persistent SHA-256 verification worker pool (100% FreeLibrary safe) */
+    if (s->sha_pool) {
+        wex_sha_pool_destroy(s->sha_pool);
+        s->sha_pool = NULL;
     }
 
     /* 2. Destroy L2 cache (unpins GPU arena if pinned) */
@@ -2435,11 +2551,13 @@ WEX_API void wex_close(wex_store_t *s) {
     if (s->io) wex_io_close(s->io);
     if (s->index_buf) wex_io_free_aligned(s->index_buf);
     free(s->expert_to_rec);
+    free(s->expert_entries);
     free(s->rec_codec_kind);
     free(s->verify_state);
     free(s->prefetched_flag);
 
     wex_s_lock_destroy(&s->scratch_lock);
+    wex_s_lock_destroy(&s->sha_pool_lock);
     wex_s_lock_destroy(&s->pf_lock);
     wex_s_cond_destroy(&s->pf_cond);
     wex_s_lock_destroy(&s->stats_lock);

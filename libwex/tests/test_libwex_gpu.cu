@@ -631,9 +631,89 @@ static void test_wnr4_mx_and_nv(Wnr4MxRec *churn_mx_out) {
             }
         }
 
+        /* Regression tests: mixed-G fallback (G=4 + G=16), large wave (n=70: exercises
+         * >32-record wnr4_cuda_launch_recs_ptr in 2-lane host modes + 2-lane micro-chunk
+         * pipelining on device), and nvalid==0 cross-stream derr safety. */
+        {
+            Wnr4MxRec rec_g16 = recs[0];
+            std::vector<uint8_t> coded16 = rec_g16.expected;
+            const uint32_t flags16 = wnr4_ceil_forward(&g, coded16.data()) | (cz ? WNR4_FLAG_CZ : 0u);
+            rec_g16.record.resize(cap);
+            const size_t nb16 = wnr4_encode(&model, &g, coded16.data(), flags16, rec_g16.owner, 16u,
+                                            rec_g16.record.data(), cap);
+            REQ(nb16 > 0 && !(nb16 & 4095u));
+            rec_g16.record.resize(nb16);
+            rec_g16.e.total_bytes = (uint32_t)nb16;
+
+            /* 1) Mixed-G batch [G=4, G=16, G=4, G=16] */
+            const WexEntry *mes[4] = { &recs[0].e, &rec_g16.e, &recs[1].e, &rec_g16.e };
+            const uint8_t *mrs[4] = { recs[0].record.data(), rec_g16.record.data(),
+                                      recs[1].record.data(), rec_g16.record.data() };
+            std::vector<std::vector<uint8_t>> mhost(4);
+            uint8_t *mhd[4];
+            int mst[4] = {7, 7, 7, 7};
+            for (int i = 0; i < 4; i++) {
+                mhost[(size_t)i].assign((size_t)g.raw, 0xA5u);
+                mhd[i] = mhost[(size_t)i].data();
+            }
+            REQ(g_ops->decode_expert_host(4, mes, mrs, 0, mhd, 1, mst) == 0);
+            REQ(mst[0] == 0 && mst[1] == 0 && mst[2] == 0 && mst[3] == 0);
+            REQ(mhost[0] == recs[0].expected && mhost[1] == rec_g16.expected &&
+                mhost[2] == recs[1].expected && mhost[3] == rec_g16.expected);
+            REQ(g_ops->decode_expert_device(4, mes, mrs, 0, ds_dev, dw_dev, (void *)user_stream, 0, mst) == 0);
+            REQ(mst[0] == 0 && mst[1] == 0 && mst[2] == 0 && mst[3] == 0);
+            for (int m = 0; m < 3; m++) {
+                std::vector<uint8_t> gs(sc[m]), gw((size_t)sc[m] * 16u);
+                CK(cudaMemcpy(gs.data(), ds_dev[3 + m], sc[m], cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(gw.data(), dw_dev[3 + m], (size_t)sc[m] * 16u, cudaMemcpyDeviceToHost));
+                REQ(std::memcmp(gs.data(), rec_g16.expected.data() + soff[m], sc[m]) == 0);
+                REQ(std::memcmp(gw.data(), rec_g16.expected.data() + woff[m], (size_t)sc[m] * 16u) == 0);
+            }
+
+            /* 2) Large wave n=70: 3-lane scratch pipeline + strict 2-lane (>32 recs -> recs_ptr!) */
+            const int BIG_N = 70;
+            std::vector<const WexEntry *> bes(BIG_N);
+            std::vector<const uint8_t *> brs(BIG_N);
+            std::vector<std::vector<uint8_t>> bhost(BIG_N);
+            std::vector<uint8_t *> bhd(BIG_N);
+            std::vector<int> bst(BIG_N, 7);
+            for (int i = 0; i < BIG_N; i++) {
+                const Wnr4MxRec &src_r = recs[(size_t)(i % 6)];
+                bes[(size_t)i] = &src_r.e;
+                brs[(size_t)i] = src_r.record.data();
+                bhost[(size_t)i].assign((size_t)g.raw, 0xA5u);
+                bhd[(size_t)i] = bhost[(size_t)i].data();
+            }
+            REQ(g_ops->decode_expert_host(BIG_N, bes.data(), brs.data(), 0, bhd.data(), 1, bst.data()) == 0);
+            for (int i = 0; i < BIG_N; i++) {
+                REQ(bst[(size_t)i] == 0 && bhost[(size_t)i] == recs[(size_t)(i % 6)].expected);
+                std::fill(bhost[(size_t)i].begin(), bhost[(size_t)i].end(), 0xA5u);
+            }
+            REQ(g_ops->decode_expert_host(BIG_N, bes.data(), brs.data(), 0, bhd.data(), 0, bst.data()) == 0);
+            for (int i = 0; i < BIG_N; i++) {
+                REQ(bst[(size_t)i] == 0 && bhost[(size_t)i] == recs[(size_t)(i % 6)].expected);
+            }
+
+            /* 3) All-invalid batch (nvalid==0) on user_stream followed by valid host decode */
+            Wnr4MxRec hdr_bad = recs[0];
+            hdr_bad.record[28] = 0xFFu; /* non-zero reserved header byte -> wnr4_parse rejects */
+            const WexEntry *bad1_e[1] = { &hdr_bad.e };
+            const uint8_t *bad1_r[1] = { hdr_bad.record.data() };
+            int bad1_st[1] = { 7 };
+            REQ(g_ops->decode_expert_device(1, bad1_e, bad1_r, 0, ds_dev, dw_dev, (void *)user_stream, 0, bad1_st) == 1);
+            REQ(bad1_st[0] == -1);
+            const WexEntry *ok1_e[1] = { &recs[0].e };
+            const uint8_t *ok1_r[1] = { recs[0].record.data() };
+            std::vector<uint8_t> ok1_h((size_t)g.raw, 0xA5u);
+            uint8_t *ok1_d[1] = { ok1_h.data() };
+            int ok1_st[1] = { 7 };
+            REQ(g_ops->decode_expert_host(1, ok1_e, ok1_r, 0, ok1_d, 1, ok1_st) == 0);
+            REQ(ok1_st[0] == 0 && ok1_h == recs[0].expected);
+        }
+
         for (int k = 0; k < 18; k++) { CK(cudaFree(ds_dev[k])); CK(cudaFree(dw_dev[k])); }
         wnr4_model_free(&model);
-        std::printf("[PASS] WNR4-MX cz=%d pb=%u: waves {1,2,4,6}, host strict/scratch, device + E8M0->f32, mixed corrupt 2-stream\n",
+        std::printf("[PASS] WNR4-MX cz=%d pb=%u: waves {1,2,4,6,70}, mixed-G, host strict/scratch, device + E8M0->f32, mixed corrupt 2-stream, nvalid=0\n",
                     cz, pb);
     }
 

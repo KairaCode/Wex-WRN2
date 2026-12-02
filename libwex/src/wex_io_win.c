@@ -306,81 +306,164 @@ int wex_io_read_exact(wex_io_t *io, uint64_t offset, void *buf, size_t len) {
     return rc;
 }
 
+#define WEX_WIN_REQ_OOO_CAP 16
+#define WEX_WIN_SUB_MIN     (512u << 10)  /* 512 KiB minimum sub-read for QD fan-out */
+#define WEX_WIN_SHA_FINE    (512u << 10)  /* 512 KiB fine streaming chunk for small batches */
+#define WEX_WIN_STACK_REQS  64
+
+typedef struct {
+    int      rep;
+    int      started;
+    int      failed;
+    int      done;
+    int      active_subs;
+    uint64_t next_off;
+    uint64_t sub_size;
+    uint64_t emit_chunk;
+    uint64_t contig_done;
+    uint64_t sha_emitted;
+    uint64_t ooo_off[WEX_WIN_REQ_OOO_CAP];
+    uint64_t ooo_end[WEX_WIN_REQ_OOO_CAP];
+    int      ooo_cnt;
+} win_req_state_t;
+
 typedef struct {
     int        req_idx;
     int        rep;
+    uint64_t   sub_off;
     uint64_t   pos;
-    uint64_t   sha_emitted;
+    uint64_t   sub_end;
     OVERLAPPED ov;
     HANDLE     ev;
     int        pending;
 } win_slot_t;
 
-static void win_slot_fail(wex_io_t *io, win_slot_t *s, wex_io_req_t *reqs,
-                          wex_io_done_fn on_done, void *ctx, int *failed) {
-    int idx = s->req_idx;
-    int rep = s->rep;
-    reqs[idx].status = -1;
-    (*failed)++;
-    wex_io_unpick_rep(&io->picker, rep, reqs[idx].length);
-    s->req_idx = -1;
-    s->pending = 0;
-    if (on_done) on_done(ctx, idx, -1);
+static void win_req_finalize(wex_io_t *io, int idx, win_req_state_t *rs,
+                             wex_io_req_t *reqs, wex_io_done_fn on_done,
+                             void *ctx, int *failed) {
+    if (rs->done) return;
+    rs->done = 1;
+    wex_io_unpick_rep(&io->picker, rs->rep, reqs[idx].length);
+    if (rs->failed) {
+        reqs[idx].status = -1;
+        (*failed)++;
+        if (on_done) on_done(ctx, idx, -1);
+    } else {
+        reqs[idx].status = 0;
+        if (on_done) on_done(ctx, idx, 0);
+    }
 }
 
-/* Advance slot after `got` bytes landed; emit chunk / done callbacks as ready.
- * Returns 1 if slot still needs more reads, 0 if request completed or failed. */
+static void win_slot_fail(wex_io_t *io, win_slot_t *s, win_req_state_t *rstates,
+                          wex_io_req_t *reqs, wex_io_done_fn on_done,
+                          void *ctx, int *failed) {
+    int idx = s->req_idx;
+    win_req_state_t *rs = &rstates[idx];
+    rs->failed = 1;
+    if (rs->active_subs > 0) rs->active_subs--;
+    s->req_idx = -1;
+    s->pending = 0;
+    if (rs->active_subs == 0) {
+        win_req_finalize(io, idx, rs, reqs, on_done, ctx, failed);
+    }
+}
+
+/* Advance slot after `got` bytes landed; emit strictly in-order chunk / done callbacks.
+ * Returns 1 if this slot still needs more reads to finish its sub-range, 0 if slot is now idle. */
 static int win_slot_advance(wex_io_t *io, win_slot_t *s, DWORD got,
-                            wex_io_req_t *reqs, wex_io_chunk_fn on_chunk,
-                            wex_io_done_fn on_done, void *ctx, int *failed) {
+                            win_req_state_t *rstates, wex_io_req_t *reqs,
+                            wex_io_chunk_fn on_chunk, wex_io_done_fn on_done,
+                            void *ctx, int *failed) {
     int idx = s->req_idx;
     wex_io_req_t *r = &reqs[idx];
+    win_req_state_t *rs = &rstates[idx];
+
     if (got == 0) {
-        win_slot_fail(io, s, reqs, on_done, ctx, failed);
+        win_slot_fail(io, s, rstates, reqs, on_done, ctx, failed);
         return 0;
     }
 
     s->pos += (uint64_t)got;
-    if (s->pos > r->length) s->pos = r->length;
+    if (s->pos > s->sub_end) s->pos = s->sub_end;
 
-    if (r->stream_chunks && on_chunk) {
-        uint64_t unemitted = s->pos - s->sha_emitted;
-        if (unemitted >= WEX_IO_SHA_CHUNK || s->pos == r->length) {
-            uint64_t off = s->sha_emitted;
-            int is_last = (s->pos == r->length) ? 1 : 0;
-            s->sha_emitted = s->pos;
-            on_chunk(ctx, idx, r->buf, off, unemitted, is_last);
+    /* Partial read within this sub-range: keep pumping this slot unless request already failed */
+    if (s->pos < s->sub_end) {
+        if (rs->failed) {
+            win_slot_fail(io, s, rstates, reqs, on_done, ctx, failed);
+            return 0;
         }
+        return 1;
     }
 
-    if (s->pos >= r->length) {
-        r->status = 0;
-        wex_io_unpick_rep(&io->picker, s->rep, r->length);
-        s->req_idx = -1;
-        s->pending = 0;
-        if (on_done) on_done(ctx, idx, 0);
+    /* Sub-range [s->sub_off, s->sub_end) completed! */
+    if (rs->active_subs > 0) rs->active_subs--;
+    uint64_t seg_off = s->sub_off;
+    uint64_t seg_end = s->sub_end;
+    s->req_idx = -1;
+    s->pending = 0;
+
+    if (rs->failed) {
+        if (rs->active_subs == 0) {
+            win_req_finalize(io, idx, rs, reqs, on_done, ctx, failed);
+        }
         return 0;
     }
-    return 1;
+
+    if (seg_off == rs->contig_done) {
+        rs->contig_done = seg_end;
+        int progress = 1;
+        while (progress && rs->ooo_cnt > 0) {
+            progress = 0;
+            for (int k = 0; k < rs->ooo_cnt; k++) {
+                if (rs->ooo_off[k] == rs->contig_done) {
+                    rs->contig_done = rs->ooo_end[k];
+                    rs->ooo_cnt--;
+                    rs->ooo_off[k] = rs->ooo_off[rs->ooo_cnt];
+                    rs->ooo_end[k] = rs->ooo_end[rs->ooo_cnt];
+                    progress = 1;
+                    break;
+                }
+            }
+        }
+    } else if (rs->ooo_cnt < WEX_WIN_REQ_OOO_CAP) {
+        rs->ooo_off[rs->ooo_cnt] = seg_off;
+        rs->ooo_end[rs->ooo_cnt] = seg_end;
+        rs->ooo_cnt++;
+    } else {
+        rs->failed = 1;
+        if (rs->active_subs == 0) {
+            win_req_finalize(io, idx, rs, reqs, on_done, ctx, failed);
+        }
+        return 0;
+    }
+
+    if (r->stream_chunks && on_chunk) {
+        while (rs->sha_emitted < rs->contig_done) {
+            uint64_t avail = rs->contig_done - rs->sha_emitted;
+            if (avail < rs->emit_chunk && rs->contig_done < r->length) break;
+            uint64_t step = (avail > rs->emit_chunk) ? rs->emit_chunk : avail;
+            uint64_t off = rs->sha_emitted;
+            rs->sha_emitted += step;
+            int is_last = (rs->sha_emitted == r->length) ? 1 : 0;
+            on_chunk(ctx, idx, r->buf, off, step, is_last);
+        }
+    }
+
+    if (rs->contig_done >= r->length && rs->active_subs == 0) {
+        win_req_finalize(io, idx, rs, reqs, on_done, ctx, failed);
+    }
+    return 0;
 }
 
-/* Issue OVERLAPPED ReadFile chunks on slot `s` until either an async read is
- * pending (returns 1) or the request completes/fails synchronously (returns 0). */
-static int win_slot_pump(wex_io_t *io, win_slot_t *s, wex_io_req_t *reqs,
-                         wex_io_chunk_fn on_chunk, wex_io_done_fn on_done,
-                         void *ctx, int *failed) {
+/* Issue OVERLAPPED ReadFile on slot `s` until either an async read is pending
+ * (returns 1) or the sub-range completes/fails synchronously (returns 0). */
+static int win_slot_pump(wex_io_t *io, win_slot_t *s, win_req_state_t *rstates,
+                         wex_io_req_t *reqs, wex_io_chunk_fn on_chunk,
+                         wex_io_done_fn on_done, void *ctx, int *failed) {
     while (s->req_idx >= 0) {
         wex_io_req_t *r = &reqs[s->req_idx];
-        uint64_t rem = r->length - s->pos;
-        uint64_t cap;
-        if (r->stream_chunks && on_chunk) {
-            uint64_t in_chunk = s->pos - s->sha_emitted;
-            cap = (in_chunk < WEX_IO_SHA_CHUNK) ? (WEX_IO_SHA_CHUNK - in_chunk) : WEX_IO_SHA_CHUNK;
-            if (cap > WEX_WIN_MAX_READ) cap = WEX_WIN_MAX_READ;
-        } else {
-            cap = WEX_WIN_MAX_READ;
-        }
-        DWORD want = (rem > cap) ? (DWORD)cap : (DWORD)rem;
+        uint64_t rem = s->sub_end - s->pos;
+        DWORD want = (rem > WEX_WIN_MAX_READ) ? (DWORD)WEX_WIN_MAX_READ : (DWORD)rem;
         uint64_t foff = r->file_offset + s->pos;
 
         memset(&s->ov, 0, sizeof(s->ov));
@@ -392,8 +475,7 @@ static int win_slot_pump(wex_io_t *io, win_slot_t *s, wex_io_req_t *reqs,
         DWORD got = 0;
         BOOL ok = ReadFile(io->handles[s->rep], r->buf + s->pos, want, &got, &s->ov);
         if (ok) {
-            /* Completed synchronously: advance and loop if more chunks remain. */
-            if (!win_slot_advance(io, s, got, reqs, on_chunk, on_done, ctx, failed)) {
+            if (!win_slot_advance(io, s, got, rstates, reqs, on_chunk, on_done, ctx, failed)) {
                 return 0;
             }
             continue;
@@ -405,10 +487,31 @@ static int win_slot_pump(wex_io_t *io, win_slot_t *s, wex_io_req_t *reqs,
             return 1;
         }
 
-        win_slot_fail(io, s, reqs, on_done, ctx, failed);
+        win_slot_fail(io, s, rstates, reqs, on_done, ctx, failed);
         return 0;
     }
     return 0;
+}
+
+static uint64_t win_choose_sub_size(const wex_io_req_t *r, int n, int max_slots,
+                                    wex_io_chunk_fn on_chunk, uint64_t *emit_chunk_out) {
+    if (r->stream_chunks && on_chunk) {
+        uint64_t ec = (r->stream_chunks >= 2) ? (uint64_t)WEX_WIN_SHA_FINE : (uint64_t)WEX_IO_SHA_CHUNK;
+        if (emit_chunk_out) *emit_chunk_out = ec;
+        return ec;
+    }
+    if (emit_chunk_out) *emit_chunk_out = WEX_IO_SHA_CHUNK;
+    if (n < max_slots && r->length >= (1u << 20)) {
+        int parts = max_slots / n;
+        if (parts > 1) {
+            uint64_t part = (r->length + (uint64_t)parts - 1u) / (uint64_t)parts;
+            part = (part + (WEX_IO_ALIGN - 1u)) & ~(uint64_t)(WEX_IO_ALIGN - 1u);
+            if (part < WEX_WIN_SUB_MIN) part = WEX_WIN_SUB_MIN;
+            if (part > WEX_WIN_MAX_READ) part = WEX_WIN_MAX_READ;
+            return part;
+        }
+    }
+    return WEX_WIN_MAX_READ;
 }
 
 int wex_io_read_batch(wex_io_t *io, wex_io_req_t *reqs, int n,
@@ -417,8 +520,39 @@ int wex_io_read_batch(wex_io_t *io, wex_io_req_t *reqs, int n,
     if (!io || !reqs) return n;
 
     int max_slots = io->qd;
-    if (max_slots > n) max_slots = n;
     if (max_slots > WEX_WIN_MAX_SLOTS) max_slots = WEX_WIN_MAX_SLOTS;
+
+    /* Determine whether any request needs sub-read fan-out (small batch or streaming chunks). */
+    int want_sub_fanout = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t min_stream = (reqs[i].stream_chunks >= 2) ? (uint64_t)WEX_WIN_SHA_FINE
+                                                           : (uint64_t)WEX_IO_SHA_CHUNK;
+        if ((reqs[i].stream_chunks && on_chunk && reqs[i].length > min_stream) ||
+            (n < max_slots && reqs[i].length >= (1u << 20)) ||
+            reqs[i].length > WEX_WIN_MAX_READ) {
+            want_sub_fanout = 1;
+            break;
+        }
+    }
+    if (!want_sub_fanout && max_slots > n) max_slots = n;
+
+    win_req_state_t rstates_stk[WEX_WIN_STACK_REQS];
+    win_req_state_t *rstates = rstates_stk;
+    int rstates_heap = 0;
+    if (n > WEX_WIN_STACK_REQS) {
+        rstates = (win_req_state_t *)calloc((size_t)n, sizeof(*rstates));
+        if (!rstates) {
+            for (int i = 0; i < n; i++) {
+                reqs[i].status = -1;
+                reqs[i].used_replica = -1;
+                if (on_done) on_done(ctx, i, -1);
+            }
+            return n;
+        }
+        rstates_heap = 1;
+    } else {
+        memset(rstates, 0, (size_t)n * sizeof(*rstates));
+    }
 
     /* Acquire reusable event pool with zero CreateEvent churn in steady state;
      * if another thread concurrently invokes read_batch, use local events safely. */
@@ -434,6 +568,7 @@ int wex_io_read_batch(wex_io_t *io, wex_io_req_t *reqs, int n,
             local_events[s] = CreateEventA(NULL, TRUE, FALSE, NULL);
             if (!local_events[s]) {
                 for (int j = 0; j < s; j++) CloseHandle(local_events[j]);
+                if (rstates_heap) free(rstates);
                 for (int i = 0; i < n; i++) {
                     reqs[i].status = -1;
                     reqs[i].used_replica = -1;
@@ -453,61 +588,120 @@ int wex_io_read_batch(wex_io_t *io, wex_io_req_t *reqs, int n,
     }
 
     int next_req = 0;
+    int rr_req = 0;
     int in_flight = 0;
     int failed = 0;
 
-    while (next_req < n || in_flight > 0) {
-        /* 1. Fill idle slots to saturate NVMe queue depth */
-        for (int s = 0; s < max_slots && next_req < n; s++) {
-            while (slots[s].req_idx < 0 && next_req < n) {
-                int idx = next_req++;
-                wex_io_req_t *r = &reqs[idx];
-                r->status = 0;
-                r->used_replica = -1;
+    for (;;) {
+        /* 1. Fill idle slots: prioritize starting new requests first, then fan out
+         *    sub-reads of active requests round-robin to saturate NVMe queue depth. */
+        int dispatched_any = 0;
+        for (int s = 0; s < max_slots; s++) {
+            while (slots[s].req_idx < 0) {
+                int pick = -1;
 
-                if (r->length == 0) {
-                    r->used_replica = 0;
-                    if (r->stream_chunks && on_chunk) {
-                        on_chunk(ctx, idx, r->buf, 0, 0, 1);
+                /* 1a. Start next unstarted request */
+                while (next_req < n) {
+                    int idx = next_req++;
+                    wex_io_req_t *r = &reqs[idx];
+                    win_req_state_t *rs = &rstates[idx];
+                    r->status = 0;
+                    r->used_replica = -1;
+                    rs->started = 1;
+
+                    if (r->length == 0) {
+                        r->used_replica = 0;
+                        rs->done = 1;
+                        if (r->stream_chunks && on_chunk) {
+                            on_chunk(ctx, idx, r->buf, 0, 0, 1);
+                        }
+                        if (on_done) on_done(ctx, idx, 0);
+                        continue;
                     }
-                    if (on_done) on_done(ctx, idx, 0);
-                    continue;
+
+                    if (!r->buf || r->file_offset > io->file_size ||
+                        r->length > io->file_size - r->file_offset) {
+                        r->status = -1;
+                        rs->failed = 1;
+                        rs->done = 1;
+                        failed++;
+                        if (on_done) on_done(ctx, idx, -1);
+                        continue;
+                    }
+
+                    int rep = wex_io_pick_rep(&io->picker, r->hint_replica, r->length);
+                    if (io->direct_flags[rep] &&
+                        (((r->file_offset & (WEX_IO_ALIGN - 1u)) != 0) ||
+                         ((r->length & (WEX_IO_ALIGN - 1u)) != 0) ||
+                         (((uintptr_t)r->buf & (WEX_IO_ALIGN - 1u)) != 0))) {
+                        wex_io_unpick_rep(&io->picker, rep, r->length);
+                        r->status = -1;
+                        rs->failed = 1;
+                        rs->done = 1;
+                        failed++;
+                        if (on_done) on_done(ctx, idx, -1);
+                        continue;
+                    }
+
+                    r->used_replica = rep;
+                    rs->rep = rep;
+                    rs->sub_size = win_choose_sub_size(r, n, max_slots, on_chunk, &rs->emit_chunk);
+                    pick = idx;
+                    break;
                 }
 
-                if (!r->buf || r->file_offset > io->file_size ||
-                    r->length > io->file_size - r->file_offset) {
-                    r->status = -1;
-                    failed++;
-                    if (on_done) on_done(ctx, idx, -1);
-                    continue;
+                /* 1b. If all requests are started, find a started request with remaining sub-reads */
+                if (pick < 0 && next_req > 0) {
+                    for (int k = 0; k < next_req; k++) {
+                        int cand = (rr_req + k) % next_req;
+                        win_req_state_t *rs = &rstates[cand];
+                        if (!rs->done && !rs->failed &&
+                            rs->next_off < reqs[cand].length &&
+                            (rs->ooo_cnt + rs->active_subs) < WEX_WIN_REQ_OOO_CAP) {
+                            pick = cand;
+                            rr_req = (cand + 1) % next_req;
+                            break;
+                        }
+                    }
                 }
 
-                int rep = wex_io_pick_rep(&io->picker, r->hint_replica, r->length);
-                if (io->direct_flags[rep] &&
-                    (((r->file_offset & (WEX_IO_ALIGN - 1u)) != 0) ||
-                     ((r->length & (WEX_IO_ALIGN - 1u)) != 0) ||
-                     (((uintptr_t)r->buf & (WEX_IO_ALIGN - 1u)) != 0))) {
-                    wex_io_unpick_rep(&io->picker, rep, r->length);
-                    r->status = -1;
-                    failed++;
-                    if (on_done) on_done(ctx, idx, -1);
-                    continue;
-                }
+                if (pick < 0) break;
 
-                r->used_replica = rep;
-                slots[s].req_idx = idx;
-                slots[s].rep = rep;
-                slots[s].pos = 0;
-                slots[s].sha_emitted = 0;
+                wex_io_req_t *r = &reqs[pick];
+                win_req_state_t *rs = &rstates[pick];
+                uint64_t off = rs->next_off;
+                uint64_t rem = r->length - off;
+                uint64_t chunk = (rem > rs->sub_size) ? rs->sub_size : rem;
+                rs->next_off = off + chunk;
+                rs->active_subs++;
+
+                slots[s].req_idx = pick;
+                slots[s].rep     = rs->rep;
+                slots[s].sub_off = off;
+                slots[s].pos     = off;
+                slots[s].sub_end = off + chunk;
                 slots[s].pending = 0;
+                dispatched_any = 1;
 
-                if (win_slot_pump(io, &slots[s], reqs, on_chunk, on_done, ctx, &failed)) {
+                if (win_slot_pump(io, &slots[s], rstates, reqs, on_chunk, on_done, ctx, &failed)) {
                     in_flight++;
                 }
             }
         }
 
-        if (in_flight == 0) continue;
+        if (in_flight == 0) {
+            if (next_req < n || dispatched_any) continue;
+            /* Check if any started request still has undispatched chunks (shouldn't happen when in_flight==0) */
+            int more = 0;
+            for (int i = 0; i < n; i++) {
+                if (!rstates[i].done && !rstates[i].failed && rstates[i].next_off < reqs[i].length) {
+                    more = 1;
+                    break;
+                }
+            }
+            if (more) continue;
+            break;
+        }
 
         /* 2. Wait for ANY in-flight OVERLAPPED transfer to complete */
         HANDLE wait_handles[WEX_WIN_MAX_SLOTS];
@@ -528,10 +722,11 @@ int wex_io_read_batch(wex_io_t *io, wex_io_req_t *reqs, int n,
         DWORD wr = WaitForMultipleObjects((DWORD)nw, wait_handles, FALSE, INFINITE);
         if ((wr - WAIT_OBJECT_0) < (DWORD)nw) {
             int first_k = (int)(wr - WAIT_OBJECT_0);
-            /* Reap the signaled slot plus any other already-finished slots to prevent starvation */
-            for (int k = first_k; k < nw; k++) {
+            /* Reap the signaled slot plus ALL other already-finished slots (full wrap-around). */
+            for (int step = 0; step < nw; step++) {
+                int k = (first_k + step) % nw;
                 win_slot_t *s = wait_slots[k];
-                if (k > first_k && !HasOverlappedIoCompleted(&s->ov)) {
+                if (step > 0 && !HasOverlappedIoCompleted(&s->ov)) {
                     continue;
                 }
                 DWORD got = 0;
@@ -543,9 +738,9 @@ int wex_io_read_batch(wex_io_t *io, wex_io_req_t *reqs, int n,
                 in_flight--;
 
                 if (!ok) {
-                    win_slot_fail(io, s, reqs, on_done, ctx, &failed);
-                } else if (win_slot_advance(io, s, got, reqs, on_chunk, on_done, ctx, &failed)) {
-                    if (win_slot_pump(io, s, reqs, on_chunk, on_done, ctx, &failed)) {
+                    win_slot_fail(io, s, rstates, reqs, on_done, ctx, &failed);
+                } else if (win_slot_advance(io, s, got, rstates, reqs, on_chunk, on_done, ctx, &failed)) {
+                    if (win_slot_pump(io, s, rstates, reqs, on_chunk, on_done, ctx, &failed)) {
                         in_flight++;
                     }
                 }
@@ -561,20 +756,28 @@ int wex_io_read_batch(wex_io_t *io, wex_io_req_t *reqs, int n,
                     GetOverlappedResult(io->handles[s->rep], &s->ov, &got, TRUE);
                     s->pending = 0;
                     in_flight--;
-                    win_slot_fail(io, s, reqs, on_done, ctx, &failed);
+                    win_slot_fail(io, s, rstates, reqs, on_done, ctx, &failed);
                 }
             }
-            while (next_req < n) {
-                int idx = next_req++;
-                reqs[idx].status = -1;
-                reqs[idx].used_replica = -1;
-                failed++;
-                if (on_done) on_done(ctx, idx, -1);
+            for (int i = 0; i < n; i++) {
+                if (!rstates[i].done) {
+                    if (rstates[i].started && reqs[i].used_replica >= 0) {
+                        rstates[i].failed = 1;
+                        win_req_finalize(io, i, &rstates[i], reqs, on_done, ctx, &failed);
+                    } else {
+                        reqs[i].status = -1;
+                        reqs[i].used_replica = -1;
+                        rstates[i].done = 1;
+                        failed++;
+                        if (on_done) on_done(ctx, i, -1);
+                    }
+                }
             }
             break;
         }
     }
 
+    if (rstates_heap) free(rstates);
     if (own_events) {
         for (int s = 0; s < max_slots; s++) CloseHandle(local_events[s]);
     } else {

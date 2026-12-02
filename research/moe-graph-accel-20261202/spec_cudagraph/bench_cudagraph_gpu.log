@@ -1,0 +1,45 @@
+=== #4b CUDA Graph Capture & Replay for WNR4-MX v2 ===
+GPU: NVIDIA GeForce RTX 5090 (SM 12.0, 170 SMs, L2 96 MiB)
+Dataset: <Q38_WNR4_V2> (REAL_WEX4_CONTAINER) | records=64 | kind=MX pb=5 G=32 | raw=2611200 B | stored/raw=0.87745
+
+=== 1. Bit-Exact Verification (CPU == GPU CUDA Graph) ===
+  Static replay (b=64, ptr kernel): 64/64 records bit-exact PASS
+  Dynamic SetParams (b=64, ptr swap reversed order): 64/64 records bit-exact PASS
+  Dynamic SetParams (b=1, inline kernel, 1 graph rotated across 64 records): 64/64 records bit-exact PASS
+  Dynamic SetParams (b=8, inline kernel, 8 rotated chunks): 64/64 records bit-exact PASS
+
+=== 2. Single-Batch Kernel Benchmark (L2 96 MiB flushed, median of 25) ===
+  batch |    W |  Standard (ms GB/s) | GraphStatic (ms GB/s) | GraphDynUpd (ms GB/s) | Cap+Inst us
+  ------+------+---------------------+---------------------+---------------------+-----------
+  b=  1 | W= 1 |  0.085 ms   30.8 GB/s |  0.085 ms   30.8 GB/s |  0.085 ms   30.8 GB/s |     38.7 us
+  b=  4 | W= 4 |  0.085 ms  123.2 GB/s |  0.085 ms  123.2 GB/s |  0.085 ms  123.2 GB/s |     85.2 us
+  b=  8 | W= 8 |  0.097 ms  215.2 GB/s |  0.097 ms  215.2 GB/s |  0.097 ms  215.2 GB/s |     28.8 us
+  b= 16 | W=16 |  0.124 ms  337.7 GB/s |  0.124 ms  337.7 GB/s |  0.124 ms  337.6 GB/s |    100.8 us
+  b= 32 | W=16 |  0.230 ms  363.0 GB/s |  0.230 ms  363.0 GB/s |  0.230 ms  363.0 GB/s |     47.5 us
+  b= 64 | W=16 |  0.458 ms  364.8 GB/s |  0.458 ms  365.3 GB/s |  0.458 ms  365.3 GB/s |     42.9 us
+
+=== 3. Host-Timed 48-Layer Decode Burst (48 back-to-back launches, median of 25) ===
+  Simulates 48 MoE layers per token step where CUDA launch & WDDM submission overhead matter most.
+
+  [48-layer burst b=1 (W=1, 125.3 MB decoded, 48-node capture+inst=281.3 us)]
+    Standard direct (48x launch)    : host  4.389 ms ( 91.4 us/L,   28.6 GB/s) | gpu  4.382 ms | cpu_submit  277.3 us | 1.000x
+    Graph static    (48x 1-node)    : host  4.530 ms ( 94.4 us/L,   27.7 GB/s) | gpu  4.518 ms | cpu_submit  284.4 us | 0.969x
+    Graph static    (1x 48-node)    : host  4.462 ms ( 93.0 us/L,   28.1 GB/s) | gpu  4.451 ms | cpu_submit   21.2 us | 0.984x
+    Graph dynamic   (48x upd+1node) : host  4.522 ms ( 94.2 us/L,   27.7 GB/s) | gpu  4.498 ms | cpu_submit  328.4 us | 0.970x
+    Graph dynamic   (48upd+1x48node): host  4.489 ms ( 93.5 us/L,   27.9 GB/s) | gpu  4.428 ms | cpu_submit   68.5 us | 0.978x (SetParams=44.2 us = 0.92 us/L)
+
+  [48-layer burst b=4 (W=4, 501.4 MB decoded, 48-node capture+inst=105.0 us)]
+    Standard direct (48x launch)    : host  4.540 ms ( 94.6 us/L,  110.4 GB/s) | gpu  4.524 ms | cpu_submit  263.1 us | 1.000x
+    Graph static    (48x 1-node)    : host  4.473 ms ( 93.2 us/L,  112.1 GB/s) | gpu  4.461 ms | cpu_submit  255.9 us | 1.015x
+    Graph static    (1x 48-node)    : host  4.451 ms ( 92.7 us/L,  112.6 GB/s) | gpu  4.443 ms | cpu_submit   15.8 us | 1.020x
+    Graph dynamic   (48x upd+1node) : host  4.482 ms ( 93.4 us/L,  111.9 GB/s) | gpu  4.470 ms | cpu_submit  282.5 us | 1.013x
+    Graph dynamic   (48upd+1x48node): host  4.472 ms ( 93.2 us/L,  112.1 GB/s) | gpu  4.384 ms | cpu_submit   71.7 us | 1.015x (SetParams=46.2 us = 0.96 us/L)
+
+  [48-layer burst b=8 (W=8, 1002.7 MB decoded, 48-node capture+inst=136.1 us)]
+    Standard direct (48x launch)    : host  5.150 ms (107.3 us/L,  194.7 GB/s) | gpu  5.130 ms | cpu_submit  256.4 us | 1.000x
+    Graph static    (48x 1-node)    : host  5.348 ms (111.4 us/L,  187.5 GB/s) | gpu  5.335 ms | cpu_submit  269.0 us | 0.963x
+    Graph static    (1x 48-node)    : host  5.120 ms (106.7 us/L,  195.8 GB/s) | gpu  5.083 ms | cpu_submit   23.6 us | 1.006x
+    Graph dynamic   (48x upd+1node) : host  5.240 ms (109.2 us/L,  191.4 GB/s) | gpu  5.226 ms | cpu_submit  287.0 us | 0.983x
+    Graph dynamic   (48upd+1x48node): host  5.151 ms (107.3 us/L,  194.7 GB/s) | gpu  5.024 ms | cpu_submit   74.8 us | 1.000x (SetParams=45.7 us = 0.95 us/L)
+
+ALL OK

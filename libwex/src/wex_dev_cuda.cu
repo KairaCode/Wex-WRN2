@@ -557,6 +557,13 @@ struct Nr3Lane {
     ~Nr3Lane() { clear(); }
 
     void clear() {
+        int prev_dev = -1;
+        bool switched = false;
+        if (device >= 0) {
+            if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device) {
+                if (cudaSetDevice(device) == cudaSuccess) switched = true;
+            }
+        }
         if (aux) { (void)cudaStreamSynchronize(aux); cudaStreamDestroy(aux); }
         if (stream) { (void)cudaStreamSynchronize(stream); cudaStreamDestroy(stream); }
         if (head) cudaEventDestroy(head);
@@ -572,6 +579,7 @@ struct Nr3Lane {
         head = data = consumed = nullptr;
         capacity = tiles = 0;
         device = -1;
+        if (switched && prev_dev >= 0) (void)cudaSetDevice(prev_dev);
         (void)cudaGetLastError();
     }
 
@@ -674,7 +682,8 @@ static void nr3_report_err(uint32_t error) {
         std::fprintf(stderr, "[libwex-cuda] WNR3 record failed integrity check (error 0x%x); rejected\n", error);
 }
 
-static void decode_nr3_subset(const std::vector<int> &indices,
+static void decode_nr3_subset(const int *indices,
+                              size_t cnt,
                               const WexEntry *const *entries,
                               const uint8_t *const *records,
                               int device,
@@ -685,7 +694,6 @@ static void decode_nr3_subset(const std::vector<int> &indices,
                               void *caller_stream,
                               int expand_e8m0_f32,
                               int *status) {
-    const size_t cnt = indices.size();
     if (!cnt) return;
     const int PENDING = 2;
     std::vector<WexNr2Record> views(cnt);
@@ -961,10 +969,27 @@ static int wnr4_entry_to_geo(const WexEntry *entry, Wnr4Geo *g, uint64_t *raw_ou
     return 0;
 }
 
+struct Wnr4MxItem {
+    int orig;
+    uint32_t model_id;
+    uint32_t owner;
+    uint32_t weight_base;
+    Wnr4Geo geo;
+};
+
+struct Wnr4MxLaneRun {
+    std::vector<size_t> item_idx;      /* index into group_items for each queued record r */
+    std::vector<size_t> draw_off;      /* offset into lane.draw for host mode */
+    cudaStream_t st = nullptr;
+    bool launched = false;
+    bool broken = false;
+};
+
 struct Wnr4MxLane {
     unsigned char *drec = nullptr; size_t drec_cap = 0;
     unsigned char *draw = nullptr; size_t draw_cap = 0;
     unsigned char *dscale_tmp = nullptr; size_t dscale_tmp_cap = 0;
+    Wnr4CudaDirectRec *ddrec = nullptr, *hdrec = nullptr; size_t ddrec_cap = 0, hdrec_cap = 0;
     Wnr4CudaJob *djob = nullptr, *hjob = nullptr; size_t djob_cap = 0, hjob_cap = 0;
     Wnr4CudaRec *dinfo = nullptr, *hinfo = nullptr; size_t dinfo_cap = 0, hinfo_cap = 0;
     uint32_t *derr = nullptr, *herr = nullptr; size_t derr_cap = 0, herr_cap = 0;
@@ -972,35 +997,54 @@ struct Wnr4MxLane {
     cudaStream_t stream = nullptr;
     bool err_dirty = true;
     int device = -1;
+    /* Reusable per-lane scratch buffers (zero per-call heap allocations in steady state) */
+    std::vector<size_t> rec_off;
+    std::vector<size_t> raw_off;
+    std::vector<size_t> stmp_off;
+    std::vector<Wnr4Record> parsed;
+    std::vector<Wnr4CudaDirectRec> direct_recs;
     std::vector<Wnr4CudaJob> by_m[3];
-    std::vector<Wnr4CudaJob> mine[3];
+    Wnr4InlineRecs irecs = {};
+    Wnr4MxLaneRun run;
 
     ~Wnr4MxLane() { clear(); }
 
     void clear() {
+        int prev_dev = -1;
+        bool switched = false;
+        if (device >= 0) {
+            if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device) {
+                if (cudaSetDevice(device) == cudaSuccess) switched = true;
+            }
+        }
         if (stream) { (void)cudaStreamSynchronize(stream); cudaStreamDestroy(stream); }
         if (drec) cudaFree(drec);
         if (draw) cudaFree(draw);
         if (dscale_tmp) cudaFree(dscale_tmp);
+        if (ddrec) cudaFree(ddrec);
         if (djob) cudaFree(djob);
         if (dinfo) cudaFree(dinfo);
         if (derr) cudaFree(derr);
         if (de8) cudaFree(de8);
+        if (hdrec) cudaFreeHost(hdrec);
         if (hjob) cudaFreeHost(hjob);
         if (hinfo) cudaFreeHost(hinfo);
         if (herr) cudaFreeHost(herr);
         if (he8) cudaFreeHost(he8);
         drec = draw = dscale_tmp = nullptr;
+        ddrec = hdrec = nullptr;
         djob = hjob = nullptr;
         dinfo = hinfo = nullptr;
         derr = herr = nullptr;
         de8 = he8 = nullptr;
         stream = nullptr;
         drec_cap = draw_cap = dscale_tmp_cap = 0;
+        ddrec_cap = hdrec_cap = 0;
         djob_cap = hjob_cap = dinfo_cap = hinfo_cap = 0;
         derr_cap = herr_cap = de8_cap = he8_cap = 0;
         err_dirty = true;
         device = -1;
+        if (switched && prev_dev >= 0) (void)cudaSetDevice(prev_dev);
         (void)cudaGetLastError();
     }
 
@@ -1043,6 +1087,10 @@ struct Wnr4MxSet {
     Wnr4MxLane lanes[2];
     cudaEvent_t e_in = nullptr;
     int e_in_dev = -1;
+    /* Reusable per-call scratch buffers */
+    std::vector<Wnr4MxItem> valid_items;
+    std::vector<uint8_t> done_flag;
+    std::vector<Wnr4MxItem> group;
 
     int device_id() const { return lanes[0].device; }
 
@@ -1083,22 +1131,6 @@ static WorkspacePool<Wnr4MxSet> &wnr4_mx_pool() {
     return *p;
 }
 
-struct Wnr4MxItem {
-    int orig;
-    uint32_t model_id;
-    uint32_t owner;
-    uint32_t weight_base;
-    Wnr4Geo geo;
-};
-
-struct Wnr4MxLaneRun {
-    std::vector<size_t> item_idx;      /* index into group_items for each queued record r */
-    std::vector<size_t> draw_off;      /* offset into lane.draw for host mode */
-    cudaStream_t st = nullptr;
-    bool launched = false;
-    bool broken = false;
-};
-
 static cudaError_t wnr4_mx_copy_back_host(const WexEntry *entry, uint32_t weight_base,
                                           const unsigned char *draw_rec, unsigned char *dst_slab,
                                           cudaStream_t st) {
@@ -1115,7 +1147,10 @@ static cudaError_t wnr4_mx_copy_back_host(const WexEntry *entry, uint32_t weight
 }
 
 /* Enqueues one lane's slice [begin, end) of `items` (all sharing `model` & `tab`).
- * Does NOT synchronize `st` so two lanes can overlap breadth-first! */
+ * Uses uniform-G record-level direct launch (wnr4_cuda_launch_recs / _ptr) with
+ * automatic fallback to per-tile job-list launch (wnr4_cuda_launch_w) for mixed-G
+ * or mixed-geometry batches, coalesced H2D DMA, lazy derr memset, and zero per-call
+ * heap allocations. Does NOT synchronize `st` so two lanes overlap breadth-first. */
 static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
                                  cudaStream_t st,
                                  cudaEvent_t wait_ev,
@@ -1142,22 +1177,25 @@ static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
     const size_t slice_n = end - begin;
     if (!slice_n) return true;
 
-    /* Pre-compute byte budgets for 8-record workspace pre-sizing (4 per lane x 2 lanes). */
+    /* Pre-compute byte budgets in reusable lane vectors (zero per-call alloc). */
     size_t need_rec = 0, max_rec = 0;
     size_t need_raw = 0, max_raw = 0;
     size_t need_stmp = 0, max_stmp = 0;
-    std::vector<size_t> rec_off(slice_n), raw_off(slice_n), stmp_off(slice_n);
+    lane.rec_off.resize(slice_n);
+    if (dst_host) lane.raw_off.resize(slice_n);
+    else if (expand_e8m0_f32) lane.stmp_off.resize(slice_n);
+
     for (size_t s = 0; s < slice_n; s++) {
         const Wnr4MxItem &it = items[begin + s];
         const WexEntry *e = entries[it.orig];
         const size_t rb = align_up((size_t)e->total_bytes, 256u);
-        rec_off[s] = need_rec;
+        lane.rec_off[s] = need_rec;
         need_rec += rb;
         if (rb > max_rec) max_rec = rb;
 
         if (dst_host) {
             const size_t sb = align_up((size_t)it.weight_base + (size_t)e->weight_bytes, 256u);
-            raw_off[s] = need_raw;
+            lane.raw_off[s] = need_raw;
             need_raw += sb;
             if (sb > max_raw) max_raw = sb;
         } else if (expand_e8m0_f32) {
@@ -1166,7 +1204,7 @@ static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
                 st_rec += align_up((size_t)e->scale_shapes[m][0] * e->scale_shapes[m][1], 16u);
             }
             st_rec = align_up(st_rec, 256u);
-            stmp_off[s] = need_stmp;
+            lane.stmp_off[s] = need_stmp;
             need_stmp += st_rec;
             if (st_rec > max_stmp) max_stmp = st_rec;
         }
@@ -1177,8 +1215,6 @@ static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
                                                                       : (4u * max_rec < (48u << 20) ? 4u * max_rec : (need_rec > (48u << 20) ? need_rec : (48u << 20))));
     const size_t want_info = slice_n < 8u ? 8u : slice_n;
     if ((!grow_dev(lane.drec, lane.drec_cap, pre_rec) && !(pre_rec > need_rec && grow_dev(lane.drec, lane.drec_cap, need_rec))) ||
-        !grow_dev(lane.dinfo, lane.dinfo_cap, want_info) ||
-        !grow_host(lane.hinfo, lane.hinfo_cap, want_info) ||
         !lane.grow_err(want_info)) {
         return false;
     }
@@ -1205,29 +1241,53 @@ static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
         return false;
     }
 
-    for (int k = 0; k < 3; k++) lane.by_m[k].clear();
+    lane.parsed.clear();
+    lane.direct_recs.clear();
     uint32_t ne8 = 0u, max_e8_count = 0u;
-    cudaError_t e = lane.clear_err_if_dirty(st);
-    if (e != cudaSuccess) {
-        (void)cudaGetLastError();
-        lane.err_dirty = true;
-        return false;
-    }
+    cudaError_t e = cudaSuccess;
 
-    /* Plan each record and immediately issue its async H2D so DMA overlaps CPU planning. */
+    bool uniform_direct = true;
+    uint32_t first_G = 0u;
+    uint32_t first_cells[3] = {0u, 0u, 0u};
+    uint32_t first_scols[3] = {0u, 0u, 0u};
+    uint32_t first_tile_base[4] = {0u, 0u, 0u, 0u};
+
+    /* Parse each record once and stream coalesced H2D DMA runs to overlap CPU & PCIe. */
+    const uint8_t *h2d_src = nullptr;
+    size_t h2d_dst_off = 0;
+    size_t h2d_len = 0;
+    auto flush_h2d = [&]() {
+        if (h2d_len && e == cudaSuccess) {
+            e = cudaMemcpyAsync(lane.drec + h2d_dst_off, h2d_src, h2d_len, cudaMemcpyHostToDevice, st);
+        }
+        h2d_src = nullptr;
+        h2d_dst_off = 0;
+        h2d_len = 0;
+    };
+
     for (size_t s = 0; s < slice_n; s++) {
         const size_t idx = begin + s;
         const Wnr4MxItem &it = items[idx];
         const WexEntry *entry = entries[it.orig];
+        const uint8_t *rec_host = records[it.orig];
+        const size_t total_b = (size_t)entry->total_bytes;
+
+        Wnr4Record pr;
+        if (model->kind != it.geo.kind || wnr4_parse(rec_host, total_b, &it.geo, &pr) ||
+            pr.model_id != model->id || pr.owner != it.owner) {
+            status[it.orig] = -1;
+            continue;
+        }
+
         unsigned char *ds[3], *dw[3];
         if (dst_host) {
-            unsigned char *base = lane.draw + raw_off[s];
+            unsigned char *base = lane.draw + lane.raw_off[s];
             for (int m = 0; m < 3; m++) {
                 ds[m] = base + entry->scale_offsets[m];
                 dw[m] = base + it.weight_base + (entry->weight_offsets[m] - entry->scale_bytes);
             }
         } else if (expand_e8m0_f32) {
-            unsigned char *sbase = lane.dscale_tmp + stmp_off[s];
+            unsigned char *sbase = lane.dscale_tmp + lane.stmp_off[s];
             size_t soff_m = 0;
             for (int m = 0; m < 3; m++) {
                 ds[m] = sbase + soff_m;
@@ -1241,22 +1301,49 @@ static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
             }
         }
 
-        for (int k = 0; k < 3; k++) lane.mine[k].clear();
         const uint32_t local_r = (uint32_t)run.item_idx.size();
-        if (wnr4_cuda_plan(&it.geo, model, records[it.orig], (size_t)entry->total_bytes,
-                           it.owner, lane.drec + rec_off[s], local_r,
-                           ds, dw, &lane.hinfo[local_r], lane.mine)) {
-            status[it.orig] = -1;
-            continue;
+        const size_t cur_off = lane.rec_off[s];
+
+        if (local_r == 0u) {
+            first_G = pr.G;
+            for (int m = 0; m < 3; m++) {
+                first_cells[m] = it.geo.cells[m];
+                first_scols[m] = it.geo.scols[m];
+            }
+            for (int k = 0; k < 4; k++) first_tile_base[k] = pr.tile_base[k];
+        } else if (uniform_direct) {
+            if (pr.G != first_G ||
+                it.geo.cells[0] != first_cells[0] || it.geo.cells[1] != first_cells[1] || it.geo.cells[2] != first_cells[2] ||
+                it.geo.scols[0] != first_scols[0] || it.geo.scols[1] != first_scols[1] || it.geo.scols[2] != first_scols[2]) {
+                uniform_direct = false;
+            }
         }
-        /* Valid record: immediately start async H2D overlap! */
-        if (e == cudaSuccess) {
-            e = cudaMemcpyAsync(lane.drec + rec_off[s], records[it.orig],
-                                (size_t)entry->total_bytes, cudaMemcpyHostToDevice, st);
+
+        Wnr4CudaDirectRec dr = {};
+        dr.rec = lane.drec + cur_off;
+        for (int m = 0; m < 3; m++) {
+            dr.dst_s[m] = ds[m];
+            dr.dst_w[m] = dw[m];
         }
-        for (int k = 0; k < 3; k++) {
-            lane.by_m[k].insert(lane.by_m[k].end(), lane.mine[k].begin(), lane.mine[k].end());
+        dr.owner = pr.owner;
+        dr.flags = pr.flags;
+        dr.anchors = (uint32_t)pr.anchor[0] | ((uint32_t)pr.anchor[1] << 8) | ((uint32_t)pr.anchor[2] << 16);
+        dr.rec_idx = local_r;
+        dr.data_at = (uint32_t)(pr.data - rec_host);
+        dr.payload = pr.payload;
+        lane.direct_recs.push_back(dr);
+        lane.parsed.push_back(pr);
+
+        /* Coalesce contiguous H2D transfers; flush immediately on discontinuity to overlap DMA. */
+        if (h2d_len && rec_host == h2d_src + h2d_len && cur_off == h2d_dst_off + h2d_len) {
+            h2d_len += total_b;
+        } else {
+            flush_h2d();
+            h2d_src = rec_host;
+            h2d_dst_off = cur_off;
+            h2d_len = total_b;
         }
+
         if (!dst_host && expand_e8m0_f32) {
             for (int m = 0; m < 3; m++) {
                 const uint32_t sc = (uint32_t)entry->scale_shapes[m][0] * entry->scale_shapes[m][1];
@@ -1269,33 +1356,119 @@ static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
             }
         }
         run.item_idx.push_back(idx);
-        if (dst_host) run.draw_off.push_back(raw_off[s]);
+        if (dst_host) run.draw_off.push_back(lane.raw_off[s]);
     }
+    flush_h2d();
 
     const size_t nvalid = run.item_idx.size();
     if (!nvalid) {
-        if (e != cudaSuccess) { (void)cudaGetLastError(); lane.err_dirty = true; }
         return true;
     }
 
-    const size_t njobs_cap = wnr4_cuda_jobs_cap(lane.by_m, nullptr);
-    const size_t want_jobs = (njobs_cap + 1u) < 8192u ? 8192u : (njobs_cap + 1u);
-    if (!grow_dev(lane.djob, lane.djob_cap, want_jobs) ||
-        !grow_host(lane.hjob, lane.hjob_cap, want_jobs)) {
-        (void)cudaStreamSynchronize(st);
-        (void)cudaGetLastError();
-        run.broken = true;
-        return false;
+    /* Lazy derr clear ONLY when nvalid > 0 (so st is always synchronized before lane release). */
+    if (e == cudaSuccess) {
+        e = lane.clear_err_if_dirty(st);
     }
-    size_t njobs = 0;
-    const uint32_t W = njobs_cap ? wnr4_cuda_jobs_into(lane.by_m, lane.hjob, &njobs) : 4u;
 
-    if (e == cudaSuccess)
-        e = cudaMemcpyAsync(lane.dinfo, lane.hinfo, sizeof(Wnr4CudaRec) * nvalid, cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess && njobs)
-        e = cudaMemcpyAsync(lane.djob, lane.hjob, sizeof(Wnr4CudaJob) * njobs, cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess && njobs)
-        e = wnr4_cuda_launch_w(tab, lane.djob, (uint32_t)njobs, lane.dinfo, lane.derr, W, st);
+    if (uniform_direct) {
+        const uint32_t ntiles_rec = first_tile_base[3];
+        const uint32_t W = wnr4_cuda_choose_warps((size_t)ntiles_rec * nvalid);
+        Wnr4CudaBatchGeo bg = {};
+        bg.kind = model->kind;
+        bg.G = first_G;
+        bg.nrecs = (uint32_t)nvalid;
+        for (int m = 0; m < 3; m++) {
+            bg.cells[m] = first_cells[m];
+            bg.scols[m] = first_scols[m];
+        }
+        for (int k = 0; k < 4; k++) bg.tile_base[k] = first_tile_base[k];
+        uint32_t blk = 0u;
+        for (int m = 0; m < 3; m++) {
+            bg.mat_blocks[m] = blk;
+            const uint32_t mt = (bg.tile_base[m + 1] - bg.tile_base[m]) * (uint32_t)nvalid;
+            blk += (mt + W - 1u) / W;
+        }
+        bg.mat_blocks[3] = blk;
+
+        if (nvalid <= WNR4_CUDA_INLINE_RECS) {
+            if (e == cudaSuccess) {
+                std::memcpy(lane.irecs.r, lane.direct_recs.data(), sizeof(Wnr4CudaDirectRec) * nvalid);
+                e = wnr4_cuda_launch_recs(tab, bg, lane.irecs, W, lane.derr, st);
+            }
+        } else {
+            if (!grow_dev(lane.ddrec, lane.ddrec_cap, nvalid) ||
+                !grow_host(lane.hdrec, lane.hdrec_cap, nvalid)) {
+                (void)cudaStreamSynchronize(st);
+                (void)cudaGetLastError();
+                lane.err_dirty = true;
+                run.broken = true;
+                return false;
+            }
+            std::memcpy(lane.hdrec, lane.direct_recs.data(), sizeof(Wnr4CudaDirectRec) * nvalid);
+            if (e == cudaSuccess)
+                e = cudaMemcpyAsync(lane.ddrec, lane.hdrec, sizeof(Wnr4CudaDirectRec) * nvalid, cudaMemcpyHostToDevice, st);
+            if (e == cudaSuccess)
+                e = wnr4_cuda_launch_recs_ptr(tab, bg, lane.ddrec, W, lane.derr, st);
+        }
+    } else {
+        /* Mixed-G or mixed-geometry fallback: per-tile job planning from already-parsed records. */
+        if (!grow_dev(lane.dinfo, lane.dinfo_cap, want_info) ||
+            !grow_host(lane.hinfo, lane.hinfo_cap, want_info)) {
+            (void)cudaStreamSynchronize(st);
+            (void)cudaGetLastError();
+            lane.err_dirty = true;
+            run.broken = true;
+            return false;
+        }
+        for (int k = 0; k < 3; k++) lane.by_m[k].clear();
+        for (size_t r = 0; r < nvalid; r++) {
+            const Wnr4MxItem &it = items[run.item_idx[r]];
+            const Wnr4Record &pr = lane.parsed[r];
+            const Wnr4CudaDirectRec &dr = lane.direct_recs[r];
+            Wnr4CudaRec &info = lane.hinfo[r];
+            info.model_id = pr.model_id;
+            info.owner = pr.owner;
+            info.flags = pr.flags;
+            info.G = pr.G;
+            info.anchors = dr.anchors;
+            info.kind = pr.kind;
+            for (int m = 0; m < 3; m++) {
+                info.scols[m] = it.geo.scols[m];
+                info.dst_s[m] = dr.dst_s[m];
+                info.dst_w[m] = dr.dst_w[m];
+            }
+            for (uint32_t t = 0; t < pr.ntiles; t++) {
+                const uint32_t o0 = wnr4_u32(pr.offsets + 4u * t);
+                const uint32_t o1 = wnr4_u32(pr.offsets + 4u * t + 4u);
+                Wnr4CudaJob j;
+                wnr4_tile_cells(pr.tile_base, it.geo.cells, pr.G, t, &j.m, &j.c0, &j.n);
+                j.tile = dr.rec + dr.data_at + o0;
+                j.nwords = (o1 - o0 - WNR4_TILE_STATE_BYTES) / 2u;
+                j.rec = (uint32_t)r;
+                j.t = t;
+                lane.by_m[j.m].push_back(j);
+            }
+        }
+        const size_t njobs_cap = wnr4_cuda_jobs_cap(lane.by_m, nullptr);
+        const size_t want_jobs = (njobs_cap + 1u) < 8192u ? 8192u : (njobs_cap + 1u);
+        if (!grow_dev(lane.djob, lane.djob_cap, want_jobs) ||
+            !grow_host(lane.hjob, lane.hjob_cap, want_jobs)) {
+            (void)cudaStreamSynchronize(st);
+            (void)cudaGetLastError();
+            lane.err_dirty = true;
+            run.broken = true;
+            return false;
+        }
+        size_t njobs = 0;
+        const uint32_t W = njobs_cap ? wnr4_cuda_jobs_into(lane.by_m, lane.hjob, &njobs) : 4u;
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(lane.dinfo, lane.hinfo, sizeof(Wnr4CudaRec) * nvalid, cudaMemcpyHostToDevice, st);
+        if (e == cudaSuccess && njobs)
+            e = cudaMemcpyAsync(lane.djob, lane.hjob, sizeof(Wnr4CudaJob) * njobs, cudaMemcpyHostToDevice, st);
+        if (e == cudaSuccess && njobs)
+            e = wnr4_cuda_launch_w(tab, lane.djob, (uint32_t)njobs, lane.dinfo, lane.derr, W, st);
+    }
+
     if (e == cudaSuccess && !dst_host && expand_e8m0_f32 && ne8) {
         e = cudaMemcpyAsync(lane.de8, lane.he8, sizeof(WexE8m0Region) * ne8, cudaMemcpyHostToDevice, st);
         if (e == cudaSuccess)
@@ -1320,7 +1493,8 @@ static bool wnr4_mx_enqueue_lane(Wnr4MxLane &lane,
     return true;
 }
 
-static void decode_wnr4_mx_subset(const std::vector<int> &indices,
+static void decode_wnr4_mx_subset(const int *indices,
+                                  size_t n_indices,
                                   const WexEntry *const *entries,
                                   const uint8_t *const *records,
                                   int device,
@@ -1331,12 +1505,30 @@ static void decode_wnr4_mx_subset(const std::vector<int> &indices,
                                   void *caller_stream,
                                   int expand_e8m0_f32,
                                   int *status) {
-    if (indices.empty()) return;
+    if (!n_indices) return;
 
-    std::vector<Wnr4MxItem> valid_items;
-    valid_items.reserve(indices.size());
+    DeviceGuard guard;
+    if (!guard.set(device)) {
+        for (size_t k = 0; k < n_indices; k++) status[indices[k]] = 1;
+        return;
+    }
 
-    for (int orig : indices) {
+    WorkspaceLease<Wnr4MxSet> lease(wnr4_mx_pool(), device);
+    if (!lease.w) {
+        for (size_t k = 0; k < n_indices; k++) status[indices[k]] = 1;
+        return;
+    }
+    Wnr4MxSet &set = *lease.w;
+    set.valid_items.clear();
+
+    uint32_t cached_mid = 0u;
+    uint32_t cached_kind = 0u;
+    bool cached_reg = false;
+    bool single_model = true;
+    uint32_t first_mid = 0u;
+
+    for (size_t k = 0; k < n_indices; k++) {
+        const int orig = indices[k];
         status[orig] = -1;
         const WexEntry *entry = entries[orig];
         const uint8_t *rec = records[orig];
@@ -1361,52 +1553,34 @@ static void decode_wnr4_mx_subset(const std::vector<int> &indices,
         }
         if (!targets_ok) continue;
 
-        uint32_t reg_kind = 0u;
-        if (!wnm4_mx_is_registered(it.model_id, &reg_kind)) {
+        if (it.model_id != cached_mid) {
+            cached_mid = it.model_id;
+            cached_kind = 0u;
+            cached_reg = wnm4_mx_is_registered(it.model_id, &cached_kind);
+        }
+        if (!cached_reg) {
             status[orig] = 1;
             continue;
         }
-        if (reg_kind != it.geo.kind) {
+        if (cached_kind != it.geo.kind) {
             status[orig] = -1;
             continue;
         }
+        if (set.valid_items.empty()) first_mid = it.model_id;
+        else if (it.model_id != first_mid) single_model = false;
+
         it.weight_base = (entry->scale_bytes + 15u) & ~15u;
-        valid_items.push_back(it);
+        set.valid_items.push_back(it);
     }
 
-    if (valid_items.empty()) return;
+    if (set.valid_items.empty()) return;
 
-    DeviceGuard guard;
-    if (!guard.set(device)) {
-        for (const auto &it : valid_items) status[it.orig] = 1;
-        return;
-    }
-
-    WorkspaceLease<Wnr4MxSet> lease(wnr4_mx_pool(), device);
-    if (!lease.w) {
-        for (const auto &it : valid_items) status[it.orig] = 1;
-        return;
-    }
-    Wnr4MxSet &set = *lease.w;
-
-    /* Group by model_id (in practice all items share one model_id -> 1 iteration). */
-    std::vector<uint8_t> done_flag(valid_items.size(), 0u);
-    for (size_t g0 = 0; g0 < valid_items.size(); g0++) {
-        if (done_flag[g0]) continue;
-        const uint32_t mid = valid_items[g0].model_id;
-        std::vector<Wnr4MxItem> group;
-        for (size_t k = g0; k < valid_items.size(); k++) {
-            if (!done_flag[k] && valid_items[k].model_id == mid) {
-                done_flag[k] = 1u;
-                group.push_back(valid_items[k]);
-            }
-        }
-
+    auto process_group = [&](uint32_t mid, const std::vector<Wnr4MxItem> &group) {
         const Wnr4Model *model = nullptr;
         Wnr4CudaTables tab = {};
         if (wnm4_mx_get(mid, device, &model, &tab)) {
             for (const auto &it : group) status[it.orig] = 1;
-            continue;
+            return;
         }
 
         const size_t gn = group.size();
@@ -1415,17 +1589,17 @@ static void decode_wnr4_mx_subset(const std::vector<int> &indices,
         if (!two_lane) {
             if (!set.lanes[0].bind_device(device)) {
                 for (const auto &it : group) status[it.orig] = 1;
-                continue;
+                return;
             }
             cudaStream_t st = (!dst_host && caller_stream) ? (cudaStream_t)caller_stream : set.lanes[0].stream;
-            Wnr4MxLaneRun run0;
+            Wnr4MxLaneRun &run0 = set.lanes[0].run;
             if (!wnr4_mx_enqueue_lane(set.lanes[0], st, nullptr, model, tab, group, 0u, gn,
                                       entries, records, dst_scale, dst_weight, dst_host,
                                       scratch_dst, expand_e8m0_f32, status, run0)) {
                 for (const auto &it : group) if (status[it.orig] != -1) status[it.orig] = 1;
-                continue;
+                return;
             }
-            if (!run0.launched) continue;
+            if (!run0.launched) return;
 
             const bool ok0 = !run0.broken && (cudaStreamSynchronize(st) == cudaSuccess);
             if (!ok0) {
@@ -1434,7 +1608,7 @@ static void decode_wnr4_mx_subset(const std::vector<int> &indices,
                 set.lanes[0].err_dirty = true;
                 for (size_t r = 0; r < run0.item_idx.size(); r++)
                     status[group[run0.item_idx[r]].orig] = 1;
-                continue;
+                return;
             }
 
             if (!dst_host || scratch_dst) {
@@ -1470,13 +1644,18 @@ static void decode_wnr4_mx_subset(const std::vector<int> &indices,
                     if (status[orig] == -2) status[orig] = copied ? 0 : 1;
                 }
             }
-            continue;
+            return;
         }
 
-        /* 2-lane breadth-first overlap for valid_count >= 4. */
+        /* Pipelined 2-lane execution for valid_count >= 4:
+         * - Direct-to-device (!dst_host): 2-lane micro-chunk pipeline (<= 8 recs / <= 24 MiB)
+         *   overlapping H2D and SM decode with bounded VRAM and minimal exposed tail.
+         * - Host scratch (dst_host && scratch_dst): 2-lane balanced halves (only 2 syncs total,
+         *   optimal on WDDM / single-copy-engine GPUs while overlapping lane 0 decode+D2H with lane 1 H2D).
+         * - Strict host (dst_host && !scratch_dst): 2-lane 2-sync overlap. */
         if (!set.lanes[0].bind_device(device) || !set.lanes[1].bind_device(device)) {
             for (const auto &it : group) status[it.orig] = 1;
-            continue;
+            return;
         }
         cudaEvent_t wait_ev = nullptr;
         if (!dst_host && caller_stream) {
@@ -1484,21 +1663,73 @@ static void decode_wnr4_mx_subset(const std::vector<int> &indices,
                 cudaEventRecord(set.e_in, (cudaStream_t)caller_stream) != cudaSuccess) {
                 (void)cudaGetLastError();
                 for (const auto &it : group) status[it.orig] = 1;
-                continue;
+                return;
             }
             wait_ev = set.e_in;
         }
 
+        if (!dst_host) {
+            const size_t avg_b = (size_t)entries[group[0].orig]->total_bytes;
+            size_t max_chunk = avg_b ? ((24u << 20) / avg_b) : 8u;
+            if (max_chunk < 2u) max_chunk = 2u;
+            if (max_chunk > 8u) max_chunk = 8u;
+
+            size_t chunk_n = (gn + 1u) / 2u;
+            if (chunk_n > max_chunk) chunk_n = max_chunk;
+            if (chunk_n < 2u) chunk_n = 2u;
+
+            bool lane_active[2] = {false, false};
+            auto finish_lane = [&](int l) {
+                if (!lane_active[l]) return;
+                lane_active[l] = false;
+                Wnr4MxLaneRun &rl = set.lanes[l].run;
+                if (!rl.launched) return;
+                const bool okl = !rl.broken && (cudaStreamSynchronize(rl.st) == cudaSuccess);
+                if (!okl) {
+                    (void)cudaGetLastError();
+                    (void)cudaStreamSynchronize(rl.st);
+                    set.lanes[l].err_dirty = true;
+                    for (size_t r = 0; r < rl.item_idx.size(); r++)
+                        status[group[rl.item_idx[r]].orig] = 1;
+                    return;
+                }
+                for (size_t r = 0; r < rl.item_idx.size(); r++) {
+                    const uint32_t err = set.lanes[l].herr[r];
+                    if (err) set.lanes[l].err_dirty = true;
+                    status[group[rl.item_idx[r]].orig] = err ? -1 : 0;
+                }
+            };
+
+            int cidx = 0;
+            for (size_t pos = 0; pos < gn; pos += chunk_n, cidx++) {
+                const size_t end_pos = (pos + chunk_n < gn) ? (pos + chunk_n) : gn;
+                const int l = cidx & 1;
+                finish_lane(l);
+                const bool enq = wnr4_mx_enqueue_lane(set.lanes[l], set.lanes[l].stream, wait_ev,
+                                                      model, tab, group, pos, end_pos,
+                                                      entries, records, dst_scale, dst_weight, dst_host,
+                                                      scratch_dst, expand_e8m0_f32, status, set.lanes[l].run);
+                if (!enq) {
+                    for (size_t k = pos; k < end_pos; k++)
+                        if (status[group[k].orig] != -1) status[group[k].orig] = 1;
+                } else {
+                    lane_active[l] = true;
+                }
+            }
+            finish_lane(0);
+            finish_lane(1);
+            return;
+        }
+
         const size_t n0 = gn / 2u;
-        Wnr4MxLaneRun run[2];
-        const bool enq0 = wnr4_mx_enqueue_lane(set.lanes[0], set.lanes[0].stream, wait_ev,
+        const bool enq0 = wnr4_mx_enqueue_lane(set.lanes[0], set.lanes[0].stream, nullptr,
                                                model, tab, group, 0u, n0,
                                                entries, records, dst_scale, dst_weight, dst_host,
-                                               scratch_dst, expand_e8m0_f32, status, run[0]);
-        const bool enq1 = wnr4_mx_enqueue_lane(set.lanes[1], set.lanes[1].stream, wait_ev,
+                                               scratch_dst, expand_e8m0_f32, status, set.lanes[0].run);
+        const bool enq1 = wnr4_mx_enqueue_lane(set.lanes[1], set.lanes[1].stream, nullptr,
                                                model, tab, group, n0, gn,
                                                entries, records, dst_scale, dst_weight, dst_host,
-                                               scratch_dst, expand_e8m0_f32, status, run[1]);
+                                               scratch_dst, expand_e8m0_f32, status, set.lanes[1].run);
 
         if (!enq0) {
             for (size_t k = 0; k < n0; k++) if (status[group[k].orig] != -1) status[group[k].orig] = 1;
@@ -1507,66 +1738,90 @@ static void decode_wnr4_mx_subset(const std::vector<int> &indices,
             for (size_t k = n0; k < gn; k++) if (status[group[k].orig] != -1) status[group[k].orig] = 1;
         }
 
-        if (!dst_host || scratch_dst) {
+        if (scratch_dst) {
             for (int l = 0; l < 2; l++) {
-                if (!run[l].launched) continue;
-                const bool okl = !run[l].broken && (cudaStreamSynchronize(run[l].st) == cudaSuccess);
+                Wnr4MxLaneRun &rl = set.lanes[l].run;
+                if (!rl.launched) continue;
+                const bool okl = !rl.broken && (cudaStreamSynchronize(rl.st) == cudaSuccess);
                 if (!okl) {
                     (void)cudaGetLastError();
-                    (void)cudaStreamSynchronize(run[l].st);
+                    (void)cudaStreamSynchronize(rl.st);
                     set.lanes[l].err_dirty = true;
-                    for (size_t r = 0; r < run[l].item_idx.size(); r++)
-                        status[group[run[l].item_idx[r]].orig] = 1;
+                    for (size_t r = 0; r < rl.item_idx.size(); r++)
+                        status[group[rl.item_idx[r]].orig] = 1;
                     continue;
                 }
-                for (size_t r = 0; r < run[l].item_idx.size(); r++) {
+                for (size_t r = 0; r < rl.item_idx.size(); r++) {
                     const uint32_t err = set.lanes[l].herr[r];
                     if (err) set.lanes[l].err_dirty = true;
-                    status[group[run[l].item_idx[r]].orig] = err ? -1 : 0;
+                    status[group[rl.item_idx[r]].orig] = err ? -1 : 0;
                 }
             }
-        } else {
-            /* Strict host mode: sync lane 0 and kick off its clean D2H while lane 1 finishes decode! */
-            bool any_copy[2] = {false, false};
-            for (int l = 0; l < 2; l++) {
-                if (!run[l].launched) continue;
-                const bool okl = !run[l].broken && (cudaStreamSynchronize(run[l].st) == cudaSuccess);
-                if (!okl) {
-                    (void)cudaGetLastError();
-                    (void)cudaStreamSynchronize(run[l].st);
+            return;
+        }
+
+        /* Strict host mode (dst_host && !scratch_dst): sync lane 0 & kick off D2H while lane 1 decodes. */
+        bool any_copy[2] = {false, false};
+        for (int l = 0; l < 2; l++) {
+            Wnr4MxLaneRun &rl = set.lanes[l].run;
+            if (!rl.launched) continue;
+            const bool okl = !rl.broken && (cudaStreamSynchronize(rl.st) == cudaSuccess);
+            if (!okl) {
+                (void)cudaGetLastError();
+                (void)cudaStreamSynchronize(rl.st);
+                set.lanes[l].err_dirty = true;
+                for (size_t r = 0; r < rl.item_idx.size(); r++)
+                    status[group[rl.item_idx[r]].orig] = 1;
+                continue;
+            }
+            for (size_t r = 0; r < rl.item_idx.size(); r++) {
+                const Wnr4MxItem &it = group[rl.item_idx[r]];
+                if (set.lanes[l].herr[r]) {
                     set.lanes[l].err_dirty = true;
-                    for (size_t r = 0; r < run[l].item_idx.size(); r++)
-                        status[group[run[l].item_idx[r]].orig] = 1;
+                    status[it.orig] = -1;
                     continue;
                 }
-                for (size_t r = 0; r < run[l].item_idx.size(); r++) {
-                    const Wnr4MxItem &it = group[run[l].item_idx[r]];
-                    if (set.lanes[l].herr[r]) {
-                        set.lanes[l].err_dirty = true;
-                        status[it.orig] = -1;
-                        continue;
-                    }
-                    if (wnr4_mx_copy_back_host(entries[it.orig], it.weight_base,
-                                               set.lanes[l].draw + run[l].draw_off[r],
-                                               dst_host[it.orig], run[l].st) != cudaSuccess) {
-                        (void)cudaGetLastError();
-                        status[it.orig] = 1;
-                        continue;
-                    }
-                    status[it.orig] = -2;
-                    any_copy[l] = true;
+                if (wnr4_mx_copy_back_host(entries[it.orig], it.weight_base,
+                                           set.lanes[l].draw + rl.draw_off[r],
+                                           dst_host[it.orig], rl.st) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    status[it.orig] = 1;
+                    continue;
                 }
-            }
-            for (int l = 0; l < 2; l++) {
-                if (!any_copy[l]) continue;
-                const bool copied = (cudaStreamSynchronize(run[l].st) == cudaSuccess);
-                if (!copied) (void)cudaGetLastError();
-                for (size_t r = 0; r < run[l].item_idx.size(); r++) {
-                    const int orig = group[run[l].item_idx[r]].orig;
-                    if (status[orig] == -2) status[orig] = copied ? 0 : 1;
-                }
+                status[it.orig] = -2;
+                any_copy[l] = true;
             }
         }
+        for (int l = 0; l < 2; l++) {
+            if (!any_copy[l]) continue;
+            Wnr4MxLaneRun &rl = set.lanes[l].run;
+            const bool copied = (cudaStreamSynchronize(rl.st) == cudaSuccess);
+            if (!copied) (void)cudaGetLastError();
+            for (size_t r = 0; r < rl.item_idx.size(); r++) {
+                const int orig = group[rl.item_idx[r]].orig;
+                if (status[orig] == -2) status[orig] = copied ? 0 : 1;
+            }
+        }
+    };
+
+    if (single_model) {
+        process_group(first_mid, set.valid_items);
+        return;
+    }
+
+    /* Multi-model batch: group by model_id using reusable vectors. */
+    set.done_flag.assign(set.valid_items.size(), 0u);
+    for (size_t g0 = 0; g0 < set.valid_items.size(); g0++) {
+        if (set.done_flag[g0]) continue;
+        const uint32_t mid = set.valid_items[g0].model_id;
+        set.group.clear();
+        for (size_t k = g0; k < set.valid_items.size(); k++) {
+            if (!set.done_flag[k] && set.valid_items[k].model_id == mid) {
+                set.done_flag[k] = 1u;
+                set.group.push_back(set.valid_items[k]);
+            }
+        }
+        process_group(mid, set.group);
     }
 }
 
@@ -1589,6 +1844,13 @@ struct Wnr4I4Slot {
     ~Wnr4I4Slot() { clear(); }
 
     void clear() {
+        int prev_dev = -1;
+        bool switched = false;
+        if (device >= 0) {
+            if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device) {
+                if (cudaSetDevice(device) == cudaSuccess) switched = true;
+            }
+        }
         if (own) { (void)cudaStreamSynchronize(own); cudaStreamDestroy(own); }
         if (drec) cudaFree(drec);
         if (draw) cudaFree(draw);
@@ -1607,6 +1869,7 @@ struct Wnr4I4Slot {
         direc_cap = hirec_cap = dijob_cap = hijob_cap = 0;
         err_dirty = true;
         device = -1;
+        if (switched && prev_dev >= 0) (void)cudaSetDevice(prev_dev);
         (void)cudaGetLastError();
     }
 
@@ -1692,6 +1955,13 @@ struct Wnr4GgSlot {
     ~Wnr4GgSlot() { clear(); }
 
     void clear() {
+        int prev_dev = -1;
+        bool switched = false;
+        if (device >= 0) {
+            if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device) {
+                if (cudaSetDevice(device) == cudaSuccess) switched = true;
+            }
+        }
         if (own) { (void)cudaStreamSynchronize(own); cudaStreamDestroy(own); }
         if (drec) cudaFree(drec);
         if (draw) cudaFree(draw);
@@ -1710,6 +1980,7 @@ struct Wnr4GgSlot {
         dgjob_cap = hgjob_cap = dcopy_cap = hcopy_cap = 0;
         err_dirty = true;
         device = -1;
+        if (switched && prev_dev >= 0) (void)cudaSetDevice(prev_dev);
         (void)cudaGetLastError();
     }
 
@@ -1805,26 +2076,37 @@ static int cuda_decode_expert_common(int n, const WexEntry *const *entries,
         return n;
     }
 
-    std::vector<int> nr3_idx;
-    std::vector<int> wnr4_idx;
+    int nr3_stk[64];
+    int wnr4_stk[64];
+    std::vector<int> nr3_heap;
+    std::vector<int> wnr4_heap;
+    int *nr3_idx = nr3_stk;
+    int *wnr4_idx = wnr4_stk;
+    size_t nr3_cnt = 0u, wnr4_cnt = 0u;
+    if (n > 64) {
+        nr3_heap.resize((size_t)n);
+        wnr4_heap.resize((size_t)n);
+        nr3_idx = nr3_heap.data();
+        wnr4_idx = wnr4_heap.data();
+    }
     for (int i = 0; i < n; i++) {
         status[i] = -1;
         const WexEntry *e = entries[i];
         if (!e) continue;
         if (wex_entry_nr_model(e)) {
-            nr3_idx.push_back(i);
+            nr3_idx[nr3_cnt++] = i;
         } else if (e->flags == WEX_ENTRY_WNR4 || e->flags == WEX_ENTRY_WNR4_NV) {
-            wnr4_idx.push_back(i);
+            wnr4_idx[wnr4_cnt++] = i;
         }
     }
 
-    if (!nr3_idx.empty()) {
-        decode_nr3_subset(nr3_idx, entries, records, device,
+    if (nr3_cnt) {
+        decode_nr3_subset(nr3_idx, nr3_cnt, entries, records, device,
                           dst_scale, dst_weight, dst_host, scratch_dst,
                           stream, expand_e8m0_f32, status);
     }
-    if (!wnr4_idx.empty()) {
-        decode_wnr4_mx_subset(wnr4_idx, entries, records, device,
+    if (wnr4_cnt) {
+        decode_wnr4_mx_subset(wnr4_idx, wnr4_cnt, entries, records, device,
                               dst_scale, dst_weight, dst_host, scratch_dst,
                               stream, expand_e8m0_f32, status);
     }
