@@ -438,12 +438,14 @@ static int win_slot_advance(wex_io_t *io, win_slot_t *s, DWORD got,
     }
 
     if (r->stream_chunks && on_chunk) {
-        uint64_t unemitted = rs->contig_done - rs->sha_emitted;
-        if (unemitted >= rs->emit_chunk || rs->contig_done == r->length) {
+        while (rs->sha_emitted < rs->contig_done) {
+            uint64_t avail = rs->contig_done - rs->sha_emitted;
+            if (avail < rs->emit_chunk && rs->contig_done < r->length) break;
+            uint64_t step = (avail > rs->emit_chunk) ? rs->emit_chunk : avail;
             uint64_t off = rs->sha_emitted;
-            int is_last = (rs->contig_done == r->length) ? 1 : 0;
-            rs->sha_emitted = rs->contig_done;
-            on_chunk(ctx, idx, r->buf, off, unemitted, is_last);
+            rs->sha_emitted += step;
+            int is_last = (rs->sha_emitted == r->length) ? 1 : 0;
+            on_chunk(ctx, idx, r->buf, off, step, is_last);
         }
     }
 
