@@ -1,0 +1,90 @@
+{
+  "date": "2026-12-03",
+  "machine": {
+    "cpu": "AMD Ryzen 9 7950X3D",
+    "ram": "32 GB DDR5-6200",
+    "gpu": "NVIDIA GeForce RTX 5090 (32 GB VRAM, sm_120)",
+    "os": "Windows 11",
+    "toolchain": "MSYS2 UCRT64 gcc 16.2 + CUDA 13.4",
+    "drives": {
+      "C": "PCIe 5.0 x4 NVMe (~12 GB/s)",
+      "U": "PCIe 4.0 x4 NVMe (~6.8 GB/s)",
+      "E": "PCIe 3.0 x4 NVMe (~3.4 GB/s)"
+    }
+  },
+  "containers": {
+    "glm53_flash_uncensored_wnr4_i4": {
+      "model": "GLM-5.3-Flash-Uncensored 321B-A15B",
+      "codec": "WNR4-I4 (codec 8, kind 3)",
+      "version": "4.0",
+      "required_features": "0x0",
+      "records": 12384,
+      "tensors": 74304,
+      "max_decoded_bytes": 14155776,
+      "safetensors_bytes": 181370000000,
+      "total_decoded_bytes": 175305129984,
+      "file_bytes": 146603069440,
+      "ratio_vs_decoded": 0.8363,
+      "ratio_vs_safetensors": 0.8083,
+      "root": "f588c9192b11f0d1e7c2caae2917cef8cb0448cec62f97ff15a2f642b3a11e94",
+      "wex4_verify": "EXIT 0 (16 threads, 146.59 GB verified)",
+      "engine_ab_single_nvme_gen3": {
+        "warmstart_safetensors_s": 17.8,
+        "warmstart_wex4_wnr4_i4_s": 15.2,
+        "cold_decode_safetensors_s": 69.7,
+        "cold_decode_wex4_wnr4_i4_s": 33.7,
+        "cold_decode_speedup": 2.07,
+        "greedy_parity": "100% bit-exact"
+      }
+    },
+    "qwen38_flash_next_wnr4_mx_v2_g32": {
+      "model": "Qwen3.8-Flash-Next 125B-A6B MXFP4",
+      "codec": "WNR4-MX v2 (codec 8, kind 0, G=32, pb=5)",
+      "version": "4.0",
+      "required_features": "0x4",
+      "records": 24576,
+      "tensors": 147456,
+      "max_decoded_bytes": 2611200,
+      "total_decoded_bytes": 64172851200,
+      "prev_g8_file_bytes": 56850000000,
+      "file_bytes": 56326574080,
+      "ratio_vs_decoded": 0.8777,
+      "raw_fallback_records": 0,
+      "root": "bf8616b3de951c76b402b8aecd1cd3328f2165e73bb8fc43f998f0e42fbc1466",
+      "wex4_verify": "EXIT 0 (24,576 / 24,576 byte-exact)",
+      "drives": "U: (Gen4) + C: (Gen5) mirror"
+    }
+  },
+  "qwen38_e2e_rtx5090": {
+    "note": "Maintainer engine tree (qwen38 + coli_cuda.dll sm_120) on production WEX4 WNR4-MX v2 G=32 container, 200-token serve runs",
+    "cold_startup": {
+      "bf16_shards_s": 11.55,
+      "trunk_cache_gen5_min_s": 4.30,
+      "trunk_cache_gen5_max_s": 5.52,
+      "warmstart_8832_experts_s": 1.91,
+      "warmstart_8832_experts_max_s": 2.32,
+      "peak_rss_before_gb": 10.01,
+      "peak_rss_after_gb": 5.62,
+      "bf16_parity": "100% bit-exact"
+    },
+    "prefill_1365_tokens": {
+      "rows_256_s": 1.421,
+      "rows_256_tok_s": 960.6,
+      "rows_512_s": 1.241,
+      "rows_512_tok_s": 1100.0,
+      "speedup_pct": 14.5
+    },
+    "decode_200_tokens": [
+      {"label": "Sampled (top_p=1.0, old qsort)", "mode": "sampled_topp1", "tok_s": 31.05, "mtp": false},
+      {"label": "Sampled (top_p=1.0, bucket+OMP)", "mode": "sampled_topp1", "tok_s": 103.30, "mtp": false},
+      {"label": "Sampled (temp=0.6, top_p=0.95, CPU)", "mode": "sampled_095", "tok_s": 95.84, "mtp": false},
+      {"label": "Sampled (GPU cand -> host draw)", "mode": "sampled_095", "tok_s": 109.10, "mtp": false},
+      {"label": "Sampled (in-kernel GPU RNG draw)", "mode": "sampled_095", "tok_s": 122.18, "mtp": false},
+      {"label": "Sampled + CUDA MTP (pinned, 0 MB VRAM)", "mode": "sampled_095", "tok_s": 163.27, "mtp": true, "mtp_ms_per_fwd": 2.76, "mask": "mask_mix184"},
+      {"label": "Greedy (temp=0, MTP=0)", "mode": "greedy", "tok_s": 119.64, "mtp": false},
+      {"label": "Greedy + CPU MTP (baseline)", "mode": "greedy", "tok_s": 38.50, "mtp": true},
+      {"label": "Greedy + CUDA MTP (pinned, 0 MB VRAM)", "mode": "greedy", "tok_s": 138.23, "mtp": true, "mtp_ms_per_fwd": 2.17, "parity": "bit-exact"},
+      {"label": "Greedy + CUDA MTP (VRAM, mask_168)", "mode": "greedy", "tok_s": 151.99, "mtp": true, "mtp_ms_per_fwd": 1.02, "parity": "bit-exact"}
+    ]
+  }
+}

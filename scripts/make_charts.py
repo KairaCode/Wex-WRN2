@@ -25,18 +25,22 @@ GB = 1e9
 # patrickbdevaney/DeepSeek-V4.1-Flash-1017-REAP192-MXFP4 @ 4ab649b2 (7,680 experts in 40 layers; the 384 MTP experts
 # have other names and are not counted) and amd/Qwen3.8-Flash-Next-Quark-MXFP4 @ b71e28af (24,576 experts).
 V41_ORIGINAL, Q38_ORIGINAL = 144_388_915_200, 64_172_851_200
-# Whole built WEX4 + WNR4 containers (2026-11-21 to 2026-12-02, docs/BENCHMARKS.md):
+# Whole built WEX4 + WNR4 containers (2026-11-21 to 2026-12-03, docs/BENCHMARKS.md):
+# GLM-5.3-Flash-Uncensored 321B-A15B WNR4-I4 (12,384 records, research/e2e-wnr4-20261203),
 # DeepSeek V4.1 REAP-192 WNR4-MX (7,680 records), Qwen3.8 MXFP4 WNR4-MX G=32 pb=5 required=0x4 (24,576 records,
-# research/libwex-wnr4-20261202), Qwen3.8 INT4-g64 WNR4-I4 (24,576 records: G=4 production & G=32 archive,
+# research/e2e-wnr4-20261203), Qwen3.8 INT4-g64 WNR4-I4 (24,576 records: G=4 production & G=32 archive,
 # research/wnr4-i4-20261122), and Qwen3.8 UD-IQ1_M WNR4-GG (24,576 records, research/wnr4-gg-20261121).
-V41_WNR4, Q38_WNR4 = 122_872_295_424, 56_328_056_832
+GLM53_DECODED, GLM53_WNR4_I4 = 175_305_129_984, 146_603_069_440
+V41_WNR4, Q38_WNR4 = 122_872_295_424, 56_326_574_080
 Q38_I4_RAW, Q38_WNR4_I4_G4, Q38_WNR4_I4_G32 = 67_995_492_352, 53_961_261_056, 53_294_047_232
 Q38_GG_RAW, Q38_WNR4_GG = 34_862_370_816, 33_377_181_696
 
 
 def chart_sizes(t):
     # docs/BENCHMARKS.md: "DeepSeek V4.1 REAP-192: container sizes", "Qwen3.8-Flash-Next MXFP4",
-    # and "WNR4 record codec: container sizes, ratio and decode speed".
+    # "WNR4 record codec: container sizes, ratio and decode speed", and "2026-12-03" (GLM-5.3 321B WNR4-I4).
+    glm53 = [('raw INT4-g64 experts', GLM53_DECODED, 'muted', '181.4 GB safetensors shards'),
+             ('WNR4-I4 (codec 8)', GLM53_WNR4_I4, 'aqua', '0.836 of raw · −34.8 GB vs shards')]
     v41 = [('original MXFP4 files', V41_ORIGINAL, 'muted', 'published safetensors'),
            ('raw WEX1', 144_389_472_256, 'gray', '+557,056 B header and table'),
            ('WNR2', 129_905_360_896, 'orange', None), ('WNR3-CZ', 123_306_192_896, 'blue', None),
@@ -49,27 +53,28 @@ def chart_sizes(t):
              ('WNR4-I4 (G=32 archive)', Q38_WNR4_I4_G32, 'aqua', None)]
     q38gg = [('raw GGUF 2-bit', Q38_GG_RAW, 'muted', 'experts-only WEX4 RAW'),
              ('WNR4-GG', Q38_WNR4_GG, 'aqua', None)]
-    h = 8.65
+    h = 9.75
     fig = cs.figure(t, h)
     cs.header(fig, t, 'Same experts, fewer bytes',
               'Routed-expert bytes: as published on Hugging Face, then in the containers. Every record decodes back\n'
               'to the published bytes (WNR3-CZ / V4.1 WNR4-MX: to the same values; -0 becomes +0).', h)
-    ax1 = cs.axes(fig, t, [0.26, 0.665, 0.68, 0.165], 'DeepSeek V4.1 REAP-192 MXFP4 · 7,680 experts')
-    ax2 = cs.axes(fig, t, [0.26, 0.455, 0.68, 0.140], 'Qwen3.8-Flash-Next MXFP4 · 24,576 experts')
-    ax3 = cs.axes(fig, t, [0.26, 0.275, 0.68, 0.110], 'Qwen3.8-Flash-Next INT4-g64 · 24,576 experts')
-    ax4 = cs.axes(fig, t, [0.26, 0.125, 0.68, 0.078], 'Qwen3.8-Flash-Next UD-IQ1_M (2-bit GGUF) · 24,576 experts')
-    for ax, rows in ((ax1, v41), (ax2, q38), (ax3, q38i4), (ax4, q38gg)):
+    ax0 = cs.axes(fig, t, [0.26, 0.775, 0.68, 0.072], 'GLM-5.3-Flash-Uncensored 321B-A15B INT4-g64 · 12,384 experts')
+    ax1 = cs.axes(fig, t, [0.26, 0.560, 0.68, 0.155], 'DeepSeek V4.1 REAP-192 MXFP4 · 7,680 experts')
+    ax2 = cs.axes(fig, t, [0.26, 0.375, 0.68, 0.125], 'Qwen3.8-Flash-Next MXFP4 · 24,576 experts')
+    ax3 = cs.axes(fig, t, [0.26, 0.220, 0.68, 0.098], 'Qwen3.8-Flash-Next INT4-g64 · 24,576 experts')
+    ax4 = cs.axes(fig, t, [0.26, 0.095, 0.68, 0.068], 'Qwen3.8-Flash-Next UD-IQ1_M (2-bit GGUF) · 24,576 experts')
+    for ax, rows in ((ax0, glm53), (ax1, v41), (ax2, q38), (ax3, q38i4), (ax4, q38gg)):
         orig = rows[0][1]
-        cs.hbars(ax, [r[0] for r in rows], [r[1] / GB for r in rows], [t[r[2]] for r in rows], t, 240,
+        cs.hbars(ax, [r[0] for r in rows], [r[1] / GB for r in rows], [t[r[2]] for r in rows], t, 295,
                  lambda v: f'{v:.1f} GB',
                  notes=[r[3] or f'{r[1] / orig:.3f} of original' for r in rows])
-        ax.set_xticks(range(0, 161, 40))
-    for ax in (ax1, ax2, ax3):
+        ax.set_xticks(range(0, 201, 50))
+    for ax in (ax0, ax1, ax2, ax3):
         ax.set_xticklabels([])
-    ax4.set_xticklabels([f'{x} GB' for x in range(0, 161, 40)])
-    cs.footer(fig, t, 'Original: safetensors expert tensors of patrickbdevaney/DeepSeek-V4.1-Flash-1017-REAP192-MXFP4 @ 4ab649b2\n'
-              'and amd/Qwen3.8-Flash-Next-Quark-MXFP4 @ b71e28af (scripts/expert_bytes.py). Containers: docs/BENCHMARKS.md,\n'
-              'research/libwex-wnr4-20261202, research/wnr4-i4-20261122 and research/wnr4-gg-20261121. GB = 10^9 bytes.', h)
+    ax4.set_xticklabels([f'{x} GB' for x in range(0, 201, 50)])
+    cs.footer(fig, t, 'Original: safetensors expert tensors (scripts/expert_bytes.py) and GLM-5.3 321B decoded INT4-g64 records.\n'
+              'Containers: docs/BENCHMARKS.md, research/e2e-wnr4-20261203, research/libwex-wnr4-20261202,\n'
+              'research/wnr4-i4-20261122 and research/wnr4-gg-20261121. GB = 10^9 bytes.', h)
     return fig
 
 
@@ -556,12 +561,86 @@ def chart_libwex_l2(t):
     return fig
 
 
+def load_e2e_20261203():
+    """Parse research/e2e-wnr4-20261203/results.json (2026-12-03 production containers & RTX 5090 E2E)."""
+    path = os.path.join(ROOT, 'research', 'e2e-wnr4-20261203', 'results.json')
+    return json.load(open(path, encoding='utf-8'))
+
+
+def chart_e2e_20261203(t):
+    # research/e2e-wnr4-20261203/results.json: Qwen3.8 125B-A6B (WNR4-MX v2 G=32) & GLM-5.3 321B-A15B (WNR4-I4).
+    d = load_e2e_20261203()
+    q_dec = {r['label']: r['tok_s'] for r in d['qwen38_e2e_rtx5090']['decode_200_tokens']}
+    q_st = d['qwen38_e2e_rtx5090']['cold_startup']
+    g_ab = d['containers']['glm53_flash_uncensored_wnr4_i4']['engine_ab_single_nvme_gen3']
+
+    h = 7.45
+    fig = cs.figure(t, h)
+    cs.header(fig, t, 'End-to-end RTX 5090 inference with WEX4 + WNR4',
+              'Production WEX4 containers on RTX 5090 (sm_120): Qwen3.8 125B-A6B (WNR4-MX v2 G=32, 200-tok serve)\n'
+              'and GLM-5.3 321B-A15B single-NVMe Gen3 streaming (WNR4-I4 vs safetensors shards, bit-exact).', h)
+
+    # Top panel: Qwen3.8 decode progression (tok/s)
+    ax1 = cs.axes(fig, t, [0.355, 0.445, 0.59, 0.365],
+                  'Qwen3.8 125B-A6B · WNR4-MX v2 (G=32) · decode (tok/s)')
+    q_rows = [
+        ('Sampled (top_p=1.0, old qsort)', q_dec['Sampled (top_p=1.0, old qsort)'], 'gray', None),
+        ('Greedy + CPU MTP (baseline)', q_dec['Greedy + CPU MTP (baseline)'], 'gray', 'FP8 MTP on CPU'),
+        ('Sampled (temp=0.6, top_p=0.95, CPU)', q_dec['Sampled (temp=0.6, top_p=0.95, CPU)'], 'muted', 'PCIe logits + CPU'),
+        ('Sampled (GPU cand -> host draw)', q_dec['Sampled (GPU cand -> host draw)'], 'blue', '+13.8%'),
+        ('Greedy (temp=0, MTP=0)', q_dec['Greedy (temp=0, MTP=0)'], 'blue', 'baseline greedy'),
+        ('Sampled (in-kernel GPU RNG)', q_dec['Sampled (in-kernel GPU RNG draw)'], 'blue', '+27.5% vs CPU'),
+        ('Greedy + CUDA MTP (0 MB VRAM)', q_dec['Greedy + CUDA MTP (pinned, 0 MB VRAM)'], 'aqua', 'bit-exact · 2.17 ms'),
+        ('Greedy + CUDA MTP (VRAM)', q_dec['Greedy + CUDA MTP (VRAM, mask_168)'], 'aqua', 'bit-exact · 1.02 ms'),
+        ('Sampled + CUDA MTP (mask_mix184)', q_dec['Sampled + CUDA MTP (pinned, 0 MB VRAM)'], 'orange', '+70.4% · lossless'),
+    ]
+    cs.hbars(ax1, [r[0] for r in q_rows], [r[1] for r in q_rows], [t[r[2]] for r in q_rows], t, 265,
+             lambda v: f'{v:.1f} tok/s', height=0.60, notes=[r[3] for r in q_rows])
+    ax1.tick_params(axis='y', labelsize=7.9)
+    ax1.set_xticks([0, 40, 80, 120, 160])
+    ax1.set_xticklabels(['0', '40', '80', '120', '160 tok/s'])
+
+    # Bottom-left: Qwen3.8 cold startup (s)
+    ax2 = cs.axes(fig, t, [0.225, 0.145, 0.255, 0.19], 'Qwen3.8 cold startup (s)')
+    ax2.title.set_fontsize(9.3)
+    st_rows = [
+        ('BF16 shards\n(10.0 GB RSS)', q_st['bf16_shards_s'], 'gray', None),
+        ('Gen5 int8 cache\n(5.6 GB RSS)', q_st['trunk_cache_gen5_min_s'], 'aqua', '−63%'),
+        ('WEX4 warmstart\n(8,832 exp)', q_st['warmstart_8832_experts_s'], 'blue', '21.7 GiB'),
+    ]
+    cs.hbars(ax2, [r[0] for r in st_rows], [r[1] for r in st_rows], [t[r[2]] for r in st_rows], t, 17.5,
+             lambda v: f'{v:.2f} s', height=0.56, notes=[r[3] for r in st_rows])
+    ax2.tick_params(axis='y', labelsize=7.4)
+    ax2.set_xticks([0, 4, 8, 12])
+    ax2.set_xticklabels(['0', '4', '8', '12 s'])
+
+    # Bottom-right: GLM-5.3 321B-A15B single-NVMe Gen3 (s, lower is better)
+    ax3 = cs.axes(fig, t, [0.685, 0.145, 0.265, 0.19], 'GLM-5.3 321B · Gen3 NVMe (s)')
+    ax3.title.set_fontsize(9.3)
+    glm_rows = [
+        ('Warmstart · safetensors', g_ab['warmstart_safetensors_s'], 'gray', None),
+        ('Warmstart · WEX4 I4', g_ab['warmstart_wex4_wnr4_i4_s'], 'blue', '−14.6%'),
+        ('Cold decode · safetensors', g_ab['cold_decode_safetensors_s'], 'gray', None),
+        ('Cold decode · WEX4 I4', g_ab['cold_decode_wex4_wnr4_i4_s'], 'aqua', '2.07x'),
+    ]
+    cs.hbars(ax3, [r[0] for r in glm_rows], [r[1] for r in glm_rows], [t[r[2]] for r in glm_rows], t, 108,
+             lambda v: f'{v:.1f} s', height=0.58, notes=[r[3] for r in glm_rows])
+    ax3.tick_params(axis='y', labelsize=7.4)
+    ax3.set_xticks([0, 25, 50, 75])
+    ax3.set_xticklabels(['0', '25', '50', '75 s'])
+
+    cs.footer(fig, t, 'Source: research/e2e-wnr4-20261203/results.json (2026-12-03, RTX 5090 sm_120, Ryzen 9 7950X3D, Windows 11).\n'
+              'Engine measurements on the maintainer tree reading the production WEX4+WNR4 containers (100% lossless / bit-exact).', h)
+    return fig
+
+
 CHARTS = {
     'sizes': chart_sizes,
     'codecs': chart_codecs,
     'wnr4-decode': chart_wnr4_decode,
     'disk-latency': chart_disk_latency,
     'libwex-l2': chart_libwex_l2,
+    'e2e-20261203': chart_e2e_20261203,
     'speed': chart_speed,
     'tests': chart_tests,
 }

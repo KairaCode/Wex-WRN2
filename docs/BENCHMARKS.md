@@ -460,6 +460,32 @@ Four lossless research accelerations verified with 0 warnings and 100% bit/token
 | `#4a` Lossless suffix-graph speculative drafter | `spec_cudagraph/wex_suffix_graph.h` | **7.60 M tok/s** ingest, **195–805 ns/call** draft; **1.97–2.14x** exact tok/fwd on C code, **2.92–3.80x** on JSON, **4.33–10.02x** on code edits |
 | `#4b` `WNR4-MX v2` CUDA Graph capture & dynamic `SetParams` | `spec_cudagraph/bench_wnr4_cudagraph.cu` | **64/64** real Qwen3.8 records bit-exact (`0.085 ms` `b=1`, `365.3 GB/s` `b=64`); **10.9–16.7x** lower static / **3.4–4.0x** lower dynamic 48-layer CPU dispatch (`0.92–0.96 us/layer`, zero recapture) |
 
+## Production WEX4 Containers & End-to-End RTX 5090 Inference (2026-12-03)
+
+Tracked summary in [research/e2e-wnr4-20261203](../research/e2e-wnr4-20261203/README.md) ([`results.json`](../research/e2e-wnr4-20261203/results.json)): two production WEX4+WNR4 deployments on the RTX 5090 desktop (`sm_120`, Windows 11, gcc 16.2, CUDA 13.4).
+
+### GLM-5.3-Flash-Uncensored 321B-A15B (`WEX4 + WNR4-I4`, single NVMe Gen3)
+
+| Metric | Safetensors shards (INT4-g64) | **WEX4 + WNR4-I4** | Delta / Parity |
+|---|---:|---:|---|
+| Routed experts on disk (12,384 experts, 74,304 tensors) | `181.37 GB` (`175.31 GB` decoded) | **`146.60 GB`** (`136.53 GiB`) | **0.8363** of decoded (**-34.8 GB** vs shards) |
+| Integrity (`wex4_verify`, 16 threads) | no per-record hash | **EXIT 0** (`146.59 GB`, root `f588c919...`) | SHA-256 per record + 32-bit tile hash |
+| Warmstart (`glm53`, async overlapped Direct I/O) | `17.8 s` | **`15.2 s`** | **-14.6%** |
+| Cold decode wall time | `69.7 s` | **`33.7 s`** | **2.07x faster**, **100% bit-exact** greedy parity |
+
+### Qwen3.8-Flash-Next 125B-A6B (`WEX4 + WNR4-MX v2 G=32 pb=5`, `required=0x4`)
+
+Upgraded production dual-NVMe mirror (`U:` Gen4 + `C:` Gen5) to `56,326,574,080 B` (**56.33 GB**, **0.8777** of `64.17 GB` decoded, `0` RAW fallbacks, root `bf8616b3...`, `24,576/24,576` byte-exact, direct-to-VRAM warmstart of `8,832` masked experts in **`1.91–2.32 s`**):
+
+| Stage / Mode (200-tok serve, RTX 5090 `sm_120`) | Before | After | Gain / Parity |
+|---|---:|---:|---|
+| Cold startup (Gen5 int8 trunk cache, `3.97 GiB` SHA-256) | `11.55 s` (`10.01 GB` RSS) | **`4.30 – 5.52 s`** (`5.62 GB` RSS) | **-52% to -63%**, bit-exact vs BF16 |
+| Prefill (`1,365` tokens, `COLI_CUDA_CHAIN_ROWS=256 → 512`) | `960.6 tok/s` (`1.421 s`) | **`1,100.0 tok/s`** (`1.241 s`) | **+14.5%** (`8,832/8,832` experts resident) |
+| Decode (`top_p=1.0`, bucket sort + OpenMP) | `31.05 tok/s` | **`103.30 tok/s`** | **3.33x** (`2,860/2,860` exact unit tests) |
+| Real-chat decode (`temp=0.6, top_p=0.95`, `MTP=0`) | `95.84 tok/s` (CPU) / `109.10` (GPU v1) | **`122.18 tok/s`** (in-kernel GPU RNG + `v_cut`) | **+27.5%** vs CPU (`199/199` on GPU, `0` fallbacks) |
+| Real-chat decode + CUDA MTP (`Q38_MTP_GPU`, `mask_mix184`, `0 MB` extra VRAM) | `29.6` (CPU MTP) / `95.84` (`MTP=0`) | **`163.27 tok/s`** (`2.76 ms/MTP`, `2.82 tok/fwd`) | **+70.4%** vs `MTP=0`, **5.5x** vs CPU MTP (100% lossless) |
+| Greedy decode (`temp=0`) + CUDA MTP (pinned `0 MB` / `Q38_MTP_VRAM=1`) | `38.5` (CPU MTP) / `119.64` (`MTP=0`) | **`138.23` / `151.99 tok/s`** (`1.02 ms/MTP`) | **+15.5% / +27.0%**, **100% bit-exact** (`200/200`) |
+
 ## Earlier results
 
 CPU-only baseline (M0, `DSV4_CUDA=0`: dense, attention and MoE on CPU), DeepSeek V4.1 Flash REAP-192 MXFP4, 16 GB RAM, warm (`docs/reports/v41-reap-baseline-m0-20261107.md`):
