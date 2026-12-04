@@ -59,6 +59,11 @@ typedef enum {
     WEX_VERIFY_ON   = 2
 } wex_verify_mode_t;
 
+/* libwex codec kinds (ABI v1; the values are fixed). 0, 5 and 6 equal the WEX4 on-disk codec ids
+ * (RAW, WNR3, WBP1). Every WNR4 record is on-disk codec 8 (docs/WEX4-SPEC.md section 7); libwex
+ * splits it by the WNR4 kind of the record's WNM4 model blob: kind 0 MX -> 8, kind 1 NV -> 9,
+ * kind 2 GG -> 10, kind 3 I4 -> 11. So 9, 10 and 11 are libwex kinds of codec 8, not WEX4 codec
+ * ids. A codec-8 record whose blob is missing or not a WNM4 model reports 8 and fails at decode. */
 typedef enum {
     WEX_CODEC_RAW     = 0,
     WEX_CODEC_WNR3    = 5,

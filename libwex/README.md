@@ -6,10 +6,31 @@
 
 Most workstations and servers hold model weights on a single NVMe drive. `libwex` is engineered to maximize effective decode throughput on one NVMe while scaling seamlessly if mirrors are present:
 
-- **L2 Compressed-RAM Sharded LRU Cache**: Stores verified compressed records in RAM (up to 25% of available memory or an explicit byte budget) with optional page-locking (`l2_pin_gpu = 1`) for fast GPU H2D transfers. Under Zipfian MoE expert routing, hot experts serve straight from compressed RAM, turning single-NVMe streaming into multi-tens-of-GB/s decoded throughput.
+- **L2 Compressed-RAM Sharded LRU Cache**: Stores verified compressed records in RAM (an explicit byte budget, or with `l2_cache_bytes = UINT64_MAX` an automatic one: 25% of the RAM free at open, at most 16 GiB, and no more than the container's stored bytes when `l2_pin_gpu = 1`; `src/wex_store.c`, open step 8) with optional page-locking (`l2_pin_gpu = 1`) for fast GPU H2D transfers. Under Zipfian MoE expert routing, hot experts serve straight from compressed RAM, turning single-NVMe streaming into multi-tens-of-GB/s decoded throughput.
 - **Adaptive Async I/O**: Uses Windows `OVERLAPPED` batch reads (with a 16 MiB per-transfer cap), Linux raw `io_uring` + `O_DIRECT`, and macOS/POSIX `F_NOCACHE` + `pread`. Optional N-mirror weighted routing activates automatically when replica paths are provided.
 - **Unified Lossless Decode**: Supports `RAW`, `WBP1`, `WNR3`, and `WNR4` (`MX`, `NV`, `GG`, `I4`) behind one opaque `wex_store_t` handle.
-- **Streaming SHA-256 Verification**: Overlaps chunked 2 MiB SHA-256 hashing (SHA-NI / ARMv8 Crypto) with async disk completions and enforces fail-closed refusal on root or record mismatches.
+- **Streaming SHA-256 Verification**: Overlaps chunked SHA-256 hashing (SHA-NI / ARMv8 Crypto) with async disk completions and enforces fail-closed refusal on root or record mismatches. Chunks are 2 MiB (`WEX_IO_SHA_CHUNK`, `src/wex_io.h` line 22) on every platform. On Windows a fetch with at most two records to verify uses 512 KiB chunks instead, so hashing overlaps the read even for a single expert record: `src/wex_store.c` lines 1375-1380 mark those requests, and `src/wex_io_win.c` picks `WEX_WIN_SHA_FINE` (512 KiB, line 311) for them in `win_choose_sub_size` (line 499). The Linux and POSIX I/O paths keep 2 MiB. Background prefetch (`wex_prefetch`) always uses 2 MiB.
+
+## Codec kinds
+
+`wex_info_t.codec_kind` and `wex_layout_t.codec_kind` hold a `wex_codec_kind_t` ([include/wex_store.h](include/wex_store.h)). Kinds 0, 5 and 6 are the WEX4 on-disk codec ids. Every WNR4 record is on-disk codec 8 ([docs/WEX4-SPEC.md](../docs/WEX4-SPEC.md) section 7); libwex reports it by the WNR4 kind of the record's WNM4 model blob, so 9, 10 and 11 are libwex kinds of codec 8, not WEX4 codec ids:
+
+| `wex_codec_kind_t` | Value | On disk |
+|---|---|---|
+| `WEX_CODEC_RAW` | 0 | codec 0 |
+| `WEX_CODEC_WNR3` | 5 | codec 5 |
+| `WEX_CODEC_WBP1` | 6 | codec 6 |
+| `WEX_CODEC_WNR4_MX` | 8 | codec 8, WNR4 kind 0 (MX) |
+| `WEX_CODEC_WNR4_NV` | 9 | codec 8, WNR4 kind 1 (NV) |
+| `WEX_CODEC_WNR4_GG` | 10 | codec 8, WNR4 kind 2 (GG) |
+| `WEX_CODEC_WNR4_I4` | 11 | codec 8, WNR4 kind 3 (I4) |
+
+A codec-8 record whose blob is missing or is not a WNM4 model is reported as 8 and fails at decode. The values are part of ABI v1 and do not change.
+
+## GPU backend and CPU fallback
+
+`gpu_device = -2` (or `gpu_helper_path = "0"`, or `WEX_CUDA_LIB=0` when no path is given) keeps the store on the CPU. Otherwise `wex_open` loads `libwex_cuda` from `gpu_helper_path` when it is set (and only from there), else from `WEX_CUDA_LIB`, the directory of `libwex`, the executable's directory and the library search path, and uses device `gpu_device` (`-1` = device 0). A helper that cannot be loaded, or an ordinal the helper does not have, is not an error: the store opens on the CPU backend (`backend_name` `cpu-avx2`, `cpu-neon` or `cpu-scalar`), `wex_fetch_host` decodes the same bytes as a forced-CPU store, and `wex_fetch_device` returns `WEX_E_DEVICE` for every item. `tests/test_libwex_c.c` checks this for all four codec-8 kinds.
+
 
 ## Quick Build
 
