@@ -15,7 +15,7 @@
 
 ## What was done on 2026-11-28 (S1)
 
-Both WNR4-MX containers were re-stamped with `wex4_restamp.py` (WEX4-SPEC section 7.3.1: the header page and the index are rewritten, the records are not). S1 says "records unchanged" ("record invariati") and that the copies on C: and on U: were re-stamped.
+Both WNR4-MX containers were re-stamped with `wex4_restamp.py` (WEX4-SPEC section 7.3.1: it writes the header page and, when a record is in canonical-zero form, the index; no record byte is written. The V4.1 file has canonical-zero records, so its index was rewritten too; the Qwen3.8 file has none, so its index is unchanged, as the dry run printed ([STATUS.md](../../STATUS.md))). S1 says "records unchanged" ("record invariati") and that the copies on C: and on U: were re-stamped.
 
 | Container | `required_features` | Root before (S3) | Root after |
 |---|---|---|---|
@@ -32,11 +32,11 @@ The roots were then updated in the engine's profile file (a backup of it was kep
 
 **Qwen3.8 MXFP4: the re-stamped `G=8` file left production on 2026-12-03 (S5).** It was replaced by a WNR4-MX v2 build with `G=32`, `pb=5`, `required_features` `0x4`: 56,326,574,080 B, root `bf8616b3de951c76b402b8aecd1cd3328f2165e73bb8fc43f998f0e42fbc1466`, 0.8777 of 64,172,851,200 B decoded, 24,576/24,576 byte-exact, `wex4_verify` EXIT 0. As read on 2026-12-04 this file is not published: the published `q38_experts.wnr4.wex` is still the re-stamped `G=8` file (S4). No committed file of the application tree at `122ae377` names `bf8616b3`; its flags catalogue still pins `ce8bca0d...` for the profile `qwen38-wnr4` (S2). The profile change rests on S5 and [STATUS.md](../../STATUS.md) only.
 
-**The build of 2026-12-02 is not the production file (S6).** `research/libwex-wnr4-20261202` converted the WEX4 RAW file (64,251,047,936 B) into a `G=32` `pb=5` build of 56,328,056,832 B, 0.8767 of WEX4 RAW, root `0e4c4601b28a95e2a78d6c4629beb66d8e1ca2336c346741bbb4756da434fcd4`. It was a test build: the file put in production on 2026-12-03 has another size (56,326,574,080 B) and another root (S5), and none of the sources says what became of the 2026-12-02 file. The two ratios have different denominators:
+**The build of 2026-12-02 is not the production file (S6).** `research/libwex-wnr4-20261202` converted the WEX4 RAW file (64,251,047,936 B) into a `G=32` `pb=5` build of 56,328,056,832 B, 0.8767 of WEX4 RAW, root `0e4c4601b28a95e2a78d6c4629beb66d8e1ca2336c346741bbb4756da434fcd4`. It is an earlier build, not the production file: the file put in production on 2026-12-03 has another size (56,326,574,080 B) and another root (S5). That difference is the only evidence; S6 calls the 2026-12-02 file a strict, byte-exact WEX4 + WNR4-MX v2 container and gives it no other role, and none of the sources says what became of it. The two ratios have different denominators:
 
 | File | Bytes | of WEX4 RAW (64,251,047,936 B) | of decoded (64,172,851,200 B) | Source of the stated ratio |
 |---|---:|---:|---:|---|
-| `G=32` test build of 2026-12-02, root `0e4c4601...` | 56,328,056,832 | **0.8767** | 0.8778 | S6 (of WEX4 RAW) |
+| `G=32` build of 2026-12-02, root `0e4c4601...` | 56,328,056,832 | **0.8767** | 0.8778 | S6 (of WEX4 RAW) |
 | `G=32` production file of 2026-12-03, root `bf8616b3...` | 56,326,574,080 | 0.8767 | **0.8777** | S5 (of decoded) |
 | `G=8`, re-stamped 2026-11-28, root `ce8bca0d...` | 56,847,855,616 | **0.885** | **0.886** | S6 ([docs/BENCHMARKS.md](../BENCHMARKS.md)) |
 

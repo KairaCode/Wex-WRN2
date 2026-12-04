@@ -37,10 +37,10 @@ The builds are named by the first eight hex digits of the SHA-256 of the install
 | Binary | Used by | 2026-11-27 23:04 to 23:39 (rebuilt from the files) | 2026-11-28, master `e0f8e301` (morning) and 08:15 | 2026-11-28 evening, master `800ee8c4` | 2026-11-29 05:30, master `dff02077` |
 |---|---|---|---|---|---|
 | `deepseek_v4.exe` | `v41gpu`, `v41gpu-wnr4` | `e06451b2` -> `7dad3ef6` | `9bce132f` | `7a515503` (built from `dab4b477`) | **`f64e6c0b`** |
-| `coli_cuda_dsv4_dg.dll` | V4.1 profiles | `ece41fb4` | unchanged | not named | not named |
-| `kaira_wex_cuda.dll` (folder `colibri-optimized`) | V4.1 profiles | `4758c38c` -> `42d25b76` (23:23) | unchanged | not named | not named |
+| `coli_cuda_dsv4_dg.dll` | V4.1 profiles | **`ece41fb4`** | unchanged | not named | not named |
+| `kaira_wex_cuda.dll` (folder `colibri-optimized`) | V4.1 profiles | `4758c38c` -> **`42d25b76`** (23:23) | unchanged | not named | not named |
 | `qwen38.exe` | `qwen38-wnr4`, `qwen38-int4g64` | `3c823e19` -> `cadb03a0` | **`d5b15c99`** | not named | not named |
 | `coli_cuda.dll` (qwen38 folders) | `qwen38-wnr4`, `qwen38-int4g64` | `e2c534b6` | `0fd601a8` -> `cdd0413e` | **`7bb1b6bd`** (built from `dab4b477`) | kept |
-| `kaira_wex_cuda.dll` (folders `colibri-q38mx`, `colibri-q38mx-wnr4`) | `qwen38-wnr4`, `qwen38-int4g64` | `4758c38c` (8,700,416 B) | unchanged | not named | not named |
+| `kaira_wex_cuda.dll` (folders `colibri-q38mx`, `colibri-q38mx-wnr4`) | `qwen38-wnr4`, `qwen38-int4g64` | **`4758c38c`** (8,700,416 B) | unchanged | not named | not named |
 
-The bold value is the last one K2 records. "Not named" means that the entry does not mention the file. On 2026-11-27 none of these builds had a `BUILD.txt` line (K2 rebuilt that entry from the files); the entries of 2026-11-28 and 2026-11-29 name the commit of each build. **After 2026-11-29 05:30 the install log has no entry**, so the engine builds behind [research/e2e-wnr4-20261203](../../research/e2e-wnr4-20261203/README.md) (the `G=32` Qwen3.8 file, the GLM-5.3 container, the new sampler and MTP paths) are **not recorded** in a committed file.
+The bold value is the last one K2 records; where a later column says "unchanged", that is the earlier value it repeats. "Not named" means that the entry does not mention the file. On 2026-11-27 none of these builds had a `BUILD.txt` line (K2 rebuilt that entry from the files); the entries of 2026-11-28 and 2026-11-29 name the commit of each build. **After 2026-11-29 05:30 the install log has no entry**, so the engine builds behind [research/e2e-wnr4-20261203](../../research/e2e-wnr4-20261203/README.md) (the `G=32` Qwen3.8 file, the GLM-5.3 container, the new sampler and MTP paths) are **not recorded** in a committed file.
