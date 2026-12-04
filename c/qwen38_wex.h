@@ -117,38 +117,54 @@ static int q38_wex_read(int fd,void *buf,int64_t n,int64_t off) {
     return pread(fd,buf,(size_t)n,(off_t)off)==(ssize_t)n?0:-1;
 }
 #ifdef _WIN32
+/* Per-thread FLS-cached manual-reset event pair for q38_wex_read2 (matching compat.h's
+ * FLS pattern: released automatically on thread exit, avoiding CreateEventA/CloseHandle
+ * per striped read even under OpenMP thread churn). */
 typedef struct { HANDLE ev[2]; } Q38WexEvPair;
-static INIT_ONCE q38_wex_ev_once=INIT_ONCE_STATIC_INIT;
-static DWORD q38_wex_ev_fls=FLS_OUT_OF_INDEXES;
-
-static VOID WINAPI q38_wex_ev_free(PVOID data) {
-    Q38WexEvPair *p=(Q38WexEvPair*)data;
-    if(!p)return;
-    if(p->ev[0])CloseHandle(p->ev[0]);
-    if(p->ev[1])CloseHandle(p->ev[1]);
-    free(p);
-}
-static BOOL CALLBACK q38_wex_ev_init(PINIT_ONCE once,PVOID param,PVOID *ctx) {
-    (void)once;(void)param;(void)ctx;
-    q38_wex_ev_fls=FlsAlloc(q38_wex_ev_free);
-    return TRUE;
-}
-/* Per-thread event pair cached in FLS: zero per-read CreateEventA/CloseHandle and
- * automatically closed on thread exit (no handle leaks across OpenMP thread churn). */
-static Q38WexEvPair *q38_wex_ev_pair(void) {
-    InitOnceExecuteOnce(&q38_wex_ev_once,q38_wex_ev_init,NULL,NULL);
-    if(q38_wex_ev_fls==FLS_OUT_OF_INDEXES)return NULL;
-    Q38WexEvPair *p=(Q38WexEvPair*)FlsGetValue(q38_wex_ev_fls);
-    if(p)return p;
-    p=(Q38WexEvPair*)calloc(1,sizeof(*p));
-    if(!p)return NULL;
-    p->ev[0]=CreateEventA(NULL,TRUE,FALSE,NULL);
-    p->ev[1]=CreateEventA(NULL,TRUE,FALSE,NULL);
-    if(!p->ev[0]||!p->ev[1]||!FlsSetValue(q38_wex_ev_fls,p)){
-        q38_wex_ev_free(p);
-        return NULL;
+static VOID WINAPI q38_wex_ev_free(PVOID p) {
+    Q38WexEvPair *ep=(Q38WexEvPair*)p;
+    if(ep){
+        if(ep->ev[0])CloseHandle(ep->ev[0]);
+        if(ep->ev[1])CloseHandle(ep->ev[1]);
+        free(ep);
     }
-    return p;
+}
+static int q38_wex_ev_pair(HANDLE ev[2],int *owned_out) {
+    static volatile LONG fls_state=0;
+    static DWORD fls_idx=FLS_OUT_OF_INDEXES;
+    if(fls_state!=2){
+        if(InterlockedCompareExchange(&fls_state,1,0)==0){
+            fls_idx=FlsAlloc(q38_wex_ev_free);
+            InterlockedExchange(&fls_state,2);
+        } else {
+            while(fls_state!=2)SwitchToThread();
+        }
+    }
+    if(fls_idx!=FLS_OUT_OF_INDEXES){
+        Q38WexEvPair *ep=(Q38WexEvPair*)FlsGetValue(fls_idx);
+        if(!ep){
+            ep=(Q38WexEvPair*)calloc(1,sizeof *ep);
+            if(ep){
+                ep->ev[0]=CreateEventA(NULL,TRUE,FALSE,NULL);
+                ep->ev[1]=CreateEventA(NULL,TRUE,FALSE,NULL);
+                if(!ep->ev[0]||!ep->ev[1]||!FlsSetValue(fls_idx,ep)){
+                    if(ep->ev[0])CloseHandle(ep->ev[0]);
+                    if(ep->ev[1])CloseHandle(ep->ev[1]);
+                    free(ep); ep=NULL;
+                }
+            }
+        }
+        if(ep){
+            ResetEvent(ep->ev[0]); ResetEvent(ep->ev[1]);
+            ev[0]=ep->ev[0]; ev[1]=ep->ev[1];
+            *owned_out=0;
+            return 1;
+        }
+    }
+    *owned_out=1;
+    ev[0]=CreateEventA(NULL,TRUE,FALSE,NULL);
+    ev[1]=CreateEventA(NULL,TRUE,FALSE,NULL);
+    return ev[0]&&ev[1];
 }
 #endif
 /* n bytes at off: the first cut from fd0, the rest from fd1 (a byte-identical mirror), both reads
@@ -156,22 +172,19 @@ static Q38WexEvPair *q38_wex_ev_pair(void) {
  * errno = EIO and, on Windows, the read's GetLastError in compat_pread_lasterr. */
 static int q38_wex_read2(int fd0,int fd1,uint8_t *buf,int64_t n,int64_t cut,int64_t off) {
 #ifdef _WIN32
-    int fd[2]={fd0,fd1},pending[2]={0,0},bad=0,ephemeral=0;
+    int fd[2]={fd0,fd1},pending[2]={0,0},bad=0,owned_ev=0;
     int64_t at[2]={off,off+cut},len[2]={cut,n-cut};
     OVERLAPPED ov[2];HANDLE h[2],ev[2]={NULL,NULL};
     DWORD err=0;
-    Q38WexEvPair *pair=q38_wex_ev_pair();
-    if(pair){ev[0]=pair->ev[0];ev[1]=pair->ev[1];}
-    else ephemeral=1;
 #define Q38_READ2_FAIL(i,code) do{if(!bad){bad=(i)+1;err=(code);}}while(0)
+    if(!q38_wex_ev_pair(ev,&owned_ev)){
+        DWORD e=GetLastError();
+        if(owned_ev){ if(ev[0])CloseHandle(ev[0]); if(ev[1])CloseHandle(ev[1]); }
+        compat_pread_lasterr=e; errno=EIO;
+        return 1;
+    }
     for(int i=0;i<2;i++){
         intptr_t osfh=_get_osfhandle(fd[i]);
-        if(ephemeral){
-            ev[i]=CreateEventA(NULL,TRUE,FALSE,NULL);
-            if(!ev[i]){Q38_READ2_FAIL(i,GetLastError());continue;}
-        }else{
-            ResetEvent(ev[i]);
-        }
         if(osfh==-1||osfh==-2||len[i]>0x7FFFFFFF){Q38_READ2_FAIL(i,ERROR_INVALID_PARAMETER);continue;}
         h[i]=(HANDLE)osfh;
         memset(&ov[i],0,sizeof ov[i]);
@@ -188,7 +201,7 @@ static int q38_wex_read2(int fd0,int fd1,uint8_t *buf,int64_t n,int64_t cut,int6
             if(!GetOverlappedResult(h[i],&ov[i],&rd,TRUE))Q38_READ2_FAIL(i,GetLastError());
             else if(rd!=(DWORD)len[i])Q38_READ2_FAIL(i,ERROR_HANDLE_EOF);
         }
-        if(ephemeral&&ev[i])CloseHandle(ev[i]);
+        if(owned_ev&&ev[i])CloseHandle(ev[i]);
     }
 #undef Q38_READ2_FAIL
     if(bad){compat_pread_lasterr=err;errno=EIO;}
@@ -217,7 +230,7 @@ static int64_t q38_wex_stripe_cut(const int *wex_cut,int r,int s,int64_t n) {
  * header page with the legacy fields (for WNR3 also the WNMD descriptor of the model blob, whose
  * SHA-256 is checked here). The page keeps the root at byte 4064, so equal pages <=> same
  * container. Record bytes and offsets are those of the old container. */
-static int q38_wex4_int4_entries(const Wex4View *v,const Cfg *c,const char *prefix,WexEntry *table,unsigned char *shas);
+static int q38_wex4_int4_entries(const Wex4View *v,const Cfg *c,const char *prefix,WexEntry *table,unsigned char *shas,uint32_t *model_blob_out,uint64_t *slab_out);
 /* int4 = the tensor-name prefix of int4-g64 experts (q38_int4_attach_wex), NULL = MXFP4 expert records */
 static int q38_wex4_manifest(int fd,const Cfg *c,unsigned char *page,unsigned char **table,
                              size_t *table_bytes,int64_t file_bytes,const char *int4) {
@@ -226,8 +239,8 @@ static int q38_wex4_manifest(int fd,const Cfg *c,unsigned char *page,unsigned ch
     uint64_t span,slab=0;uint32_t r,flags=0,model_blob=0;
     const char *pin=getenv("COLI_WEX_ROOT");
     int bad=1;
-    /* int4 records are plain RAW records (no EXPERT flag, so no expert grid in the header) */
-    if(wex4_parse_header(page,(uint64_t)file_bytes,&h)||(h.required&WEX4_REQ_WNR4_EXPERT)||
+    /* int4 records have no EXPERT flag, so no expert grid in the header */
+    if(wex4_parse_header(page,(uint64_t)file_bytes,&h)||
        (int4?h.layers!=0u:h.layers!=(uint32_t)c->layers||h.experts!=(uint32_t)c->experts))return -1;
     if(pin&&*pin){
         char hex[65];
@@ -239,33 +252,50 @@ static int q38_wex4_manifest(int fd,const Cfg *c,unsigned char *page,unsigned ch
     /* the record hashes sit right behind the table (span bytes), 32 per slot (COLI_WEX_VERIFY) */
     uint64_t shas=wex4_align((uint64_t)L*E*32u);
     if(posix_memalign(&index,WEX_ALIGN,(size_t)wex4_align(h.index_bytes)+WEX_ALIGN)||posix_memalign(&t,WEX_ALIGN,(size_t)(span+shas)))goto done;
-    if(q38_wex_read(fd,index,(int64_t)wex4_align(h.index_bytes),(int64_t)h.index_offset)||
-       wex4_open(&h,(const unsigned char*)index,(size_t)wex4_align(h.index_bytes),&v))goto done;
+    if(q38_wex_read(fd,index,(int64_t)wex4_align(h.index_bytes),(int64_t)h.index_offset))goto done;
+    /* a pre-bit file (WEX4-SPEC 7.3.1: WNR4 expert records, required_features without bit 0x4) still loads */
+    if(!int4)h.legacy=WEX4_LEGACY_WNR4_EXPERT;
+    if(wex4_open(&h,(const unsigned char*)index,(size_t)wex4_align(h.index_bytes),&v))goto done;
     memset(t,0,(size_t)(span+shas));
-    if(int4&&q38_wex4_int4_entries(&v,c,int4,(WexEntry*)t,(unsigned char*)t+span))goto done;
+    if(int4){
+        if(q38_wex4_int4_entries(&v,c,int4,(WexEntry*)t,(unsigned char*)t+span,&model_blob,&slab))goto done;
+        if(model_blob)flags|=WEX_HEADER_WNR4_I4;
+    }
     for(r=0;!int4&&r<h.records;r++){
         wex4_get_record(&v,r,&rec);
         if(!(rec.flags&WEX4_REC_EXPERT))continue;
-        if(rec.codec!=WEX4_CODEC_RAW&&rec.codec!=WEX4_CODEC_WNR3)goto done;
         size_t slot=(size_t)(rec.owner>>16)*h.experts+(rec.owner&0xffffu);
         memcpy((unsigned char*)t+span+slot*32u,rec.sha,32u);
         if(wex4_expert_entry(&v,r,&((WexEntry*)t)[slot]))goto done;
         if(wex4_align(rec.decoded)>slab)slab=wex4_align(rec.decoded);
         if(rec.flags&WEX4_REC_VALUE_EXACT)flags|=WEX_HEADER_CANONICAL_ZERO;
         if(rec.codec==WEX4_CODEC_WNR3){
+            if(flags&WEX_HEADER_WNR4)goto done;
             flags|=WEX_HEADER_NEURAL_RANS3;
+            if(model_blob&&model_blob!=rec.blob)goto done;   /* one registered model */
+            model_blob=rec.blob;
+        } else if(rec.codec==WEX4_CODEC_WNR4){
+            if(flags&WEX_HEADER_NEURAL_RANS3)goto done;
+            flags|=WEX_HEADER_WNR4;
             if(model_blob&&model_blob!=rec.blob)goto done;   /* one registered model */
             model_blob=rec.blob;
         }
     }
     for(r=0;(flags&WEX_HEADER_CANONICAL_ZERO)&&r<h.records;r++){   /* canonical zero is per container here */
         wex4_get_record(&v,r,&rec);
-        if(rec.codec==WEX4_CODEC_WNR3&&!(rec.flags&WEX4_REC_VALUE_EXACT))goto done;
+        if((rec.codec==WEX4_CODEC_WNR3||rec.codec==WEX4_CODEC_WNR4)&&!(rec.flags&WEX4_REC_VALUE_EXACT))goto done;
     }
+    /* canonical zero comes from the hashed index alone: a pre-bit file cannot say it there, so one whose records are
+     * in that form is refused record by record (wex_nr3_owner_ok) until it is re-stamped */
+    if((flags&WEX_HEADER_WNR4)&&!(h.required&WEX4_REQ_WNR4_EXPERT))
+        fprintf(stderr,"[qwen38] pre-bit WNR4 container (required_features without bit 0x4): read in legacy mode. "
+                       "Re-stamp it with tools/wex4_restamp.py; its root changes, so a COLI_WEX_ROOT pin must follow\n");
     memset(&blob,0,sizeof blob);
     if(model_blob){
         unsigned char digest[32];uint64_t at;
         wex4_get_blob(&v,model_blob-1u,&blob);
+        if(int4&&(blob.kind!=WEX4_BLOB_WNM4||blob.bytes!=196688u||!blob.id))goto done;
+        if(!int4&&(flags&WEX_HEADER_WNR4)&&(blob.kind!=WEX4_BLOB_WNM4||!blob.bytes||blob.bytes>WEX4_MAX_DECODED||!blob.id))goto done;
         if(posix_memalign(&model,WEX_ALIGN,(size_t)wex4_align(blob.bytes))||
            q38_wex_read(fd,model,(int64_t)wex4_align(blob.bytes),(int64_t)blob.offset))goto done;
         wex4_sha256((const unsigned char*)model,(size_t)blob.bytes,digest);
@@ -300,9 +330,22 @@ done:
  * the record's place and size (codec 0, flags 0) and its SHA-256; an expert with no gate codes
  * stays absent (total_bytes 0, the attach refuses it inside the loaded range). -1 on anything
  * else: a part missing, another dtype, shape, order, codec or record. */
-static int q38_wex4_int4_entries(const Wex4View *v,const Cfg *c,const char *prefix,WexEntry *table,unsigned char *shas) {
+static int q38_wex4_parse_u32(const unsigned char *s,const unsigned char *end,int limit,int *val_out,const unsigned char **next_out) {
+    if(s>=end||*s<'0'||*s>'9')return -1;
+    if(*s=='0'&&s+1<end&&s[1]>='0'&&s[1]<='9')return -1;   /* canonical decimal only */
+    int64_t v=0;
+    while(s<end&&*s>='0'&&*s<='9'){
+        v=v*10+(*s-'0');
+        if(v>=limit)return -1;
+        s++;
+    }
+    *val_out=(int)v; *next_out=s;
+    return 0;
+}
+static int q38_wex4_int4_entries(const Wex4View *v,const Cfg *c,const char *prefix,WexEntry *table,unsigned char *shas,uint32_t *model_blob_out,uint64_t *slab_out) {
     static const char *proj[3]={"gate_proj","up_proj","down_proj"};
     int64_t rows[3]={c->inter,c->inter,c->hidden},cols[3]={c->hidden,c->hidden,c->inter},record=0;
+    uint32_t model_blob=0;
     /* the sidecar's index.json (pack --extra) names the code layout: same-shape codes of another encoding
      * would pass the checks below, so its format and layout strings must be in the metadata
      * shortcut: substring match in the meta JSON, not a parse; enough while one int4 format exists */
@@ -314,30 +357,57 @@ static int q38_wex4_int4_entries(const Wex4View *v,const Cfg *c,const char *pref
                                                 "(pack it with --extra experts-int4g64/index.json)\n",need[k]);return -1;}
     }
     for(int k=0;k<3;k++)record+=rows[k]*(q38_int4_row_bytes((int)cols[k])+q38_int4_groups((int)cols[k])*(int64_t)sizeof(float));
-    for(int layer=0;layer<c->layers;layer++)
-        for(int expert=0;expert<c->experts;expert++){
-            Wex4Record rec;Wex4Tensor t;int64_t first=-1;uint64_t at=0;uint32_t rix=0;
-            for(int part=0;part<6;part++){
-                int k=part%3,scale=part>=3;char name[384];
-                int n=snprintf(name,sizeof name,"%s.layers.%d.mlp.experts.%d.%s.weight%s",prefix,layer,expert,proj[k],scale?".qs":"");
-                int64_t ti=n>0&&(size_t)n<sizeof name?wex4_find(v,(const unsigned char*)name,(size_t)n):-1;
-                if(ti<0){ if(!part)break; return -1; }
-                wex4_get_tensor(v,(uint32_t)ti,&t);
-                int64_t width=scale?q38_int4_groups((int)cols[k]):q38_int4_row_bytes((int)cols[k]);
-                if(!part){first=ti;rix=t.record;wex4_get_record(v,rix,&rec);}
-                if(t.dtype!=(scale?13u:WEX4_DT_U8)||t.rank!=2||t.shape[0]!=(uint64_t)rows[k]||t.shape[1]!=(uint64_t)width||
-                   t.record_count!=1||t.record!=rix||
-                   ti!=first+part||t.offset!=at)return -1;
-                at+=t.nbytes;
-            }
-            if(first<0)continue;
-            if(rec.codec!=WEX4_CODEC_RAW||rec.flags||rec.tensor_count!=6u||rec.first_tensor!=(uint32_t)first||
-               rec.decoded!=(uint64_t)record||at!=(uint64_t)record)return -1;
-            size_t slot=(size_t)layer*c->experts+expert;
-            memset(&table[slot],0,sizeof table[slot]);
-            table[slot].file_offset=rec.offset;table[slot].total_bytes=rec.stored;
-            memcpy(shas+slot*32u,rec.sha,32u);
+    uint64_t aligned=wex4_align((uint64_t)record);
+    if(slab_out)*slab_out=aligned;
+    /* Single linear pass over the index records (replaces L*E*6 binary searches). */
+    const size_t plen=strlen(prefix);
+    static const char mid_l[]=".layers.", mid_e[]=".mlp.experts.", tail_g[]=".gate_proj.weight";
+    const size_t mid_l_len=sizeof(mid_l)-1, mid_e_len=sizeof(mid_e)-1, tail_g_len=sizeof(tail_g)-1;
+    for(uint32_t r=0;r<v->h.records;r++){
+        Wex4Record rec; Wex4Tensor t;
+        wex4_get_record(v,r,&rec);
+        if(!rec.tensor_count)continue;
+        wex4_get_tensor(v,rec.first_tensor,&t);
+        const unsigned char *p=t.name,*end=t.name+t.name_len;
+        if((size_t)(end-p)<=plen+mid_l_len||memcmp(p,prefix,plen)||memcmp(p+plen,mid_l,mid_l_len))continue;
+        p+=plen+mid_l_len;
+        int layer=0,expert=0;
+        if(q38_wex4_parse_u32(p,end,c->layers,&layer,&p))continue;
+        if((size_t)(end-p)<=mid_e_len||memcmp(p,mid_e,mid_e_len))continue;
+        p+=mid_e_len;
+        if(q38_wex4_parse_u32(p,end,c->experts,&expert,&p))continue;
+        if((size_t)(end-p)!=tail_g_len||memcmp(p,tail_g,tail_g_len))continue;
+        if((rec.codec!=WEX4_CODEC_RAW&&rec.codec!=WEX4_CODEC_WNR4)||rec.flags||rec.tensor_count!=6u||
+           rec.decoded!=(uint64_t)record||rec.first_tensor+6u>v->h.tensors)return -1;
+        uint64_t at=0;
+        for(int part=0;part<6;part++){
+            int k=part%3,scale=part>=3; char name[384];
+            int n=snprintf(name,sizeof name,"%s.layers.%d.mlp.experts.%d.%s.weight%s",prefix,layer,expert,proj[k],scale?".qs":"");
+            if(n<=0||(size_t)n>=sizeof name)return -1;
+            wex4_get_tensor(v,rec.first_tensor+(uint32_t)part,&t);
+            int64_t width=scale?q38_int4_groups((int)cols[k]):q38_int4_row_bytes((int)cols[k]);
+            if(t.name_len!=(uint32_t)n||memcmp(t.name,name,(size_t)n)||
+               t.dtype!=(scale?13u:WEX4_DT_U8)||t.rank!=2||t.shape[0]!=(uint64_t)rows[k]||t.shape[1]!=(uint64_t)width||
+               t.record_count!=1||t.record!=r||t.offset!=at)return -1;
+            at+=t.nbytes;
         }
+        if(at!=(uint64_t)record)return -1;
+        if(rec.codec==WEX4_CODEC_WNR4){
+            if(!rec.blob||(model_blob&&model_blob!=rec.blob))return -1;
+            model_blob=rec.blob;
+        }
+        size_t slot=(size_t)layer*c->experts+expert;
+        if(table[slot].total_bytes)return -1;   /* duplicate expert record */
+        memset(&table[slot],0,sizeof table[slot]);
+        table[slot].file_offset=rec.offset;
+        table[slot].total_bytes=rec.stored;
+        table[slot].weight_bytes=(uint32_t)rec.decoded;
+        table[slot].scale_bytes=(uint32_t)aligned;
+        table[slot].scale_offsets[0]=rec.owner;
+        table[slot].flags=(rec.codec==WEX4_CODEC_WNR4)?WEX_ENTRY_WNR4_I4:0u;
+        memcpy(shas+slot*32u,rec.sha,32u);
+    }
+    if(model_blob_out)*model_blob_out=model_blob;
     return 0;
 }
 
@@ -382,14 +452,43 @@ static void q38_wex_model(int fd,const unsigned char *page,const char *path) {
     if(bad)q38_mx4_refuse(path,"its WNM2 model does not load");
 }
 
-/* One entry is this model's MXFP4 record: raw (codec 0) or, in a WNR3 container, codec 5
- * (wex_validate_table has checked its place in the file and its size against its codec). */
+/* WNR4-I4: the container's WNM4 kind-3 model blob (196,688 B), registered with CPU & CUDA helper. */
+static void q38_wex_i4_model(int fd,const unsigned char *page,const char *path) {
+    const unsigned char *d=page+WEX_NR2_DESCRIPTOR_OFFSET;
+    uint32_t magic=wex_read_u32_le(d),bytes=wex_read_u32_le(d+4u),id=wex_read_u32_le(d+16u),got=0;
+    uint64_t at=(uint64_t)wex_read_u32_le(d+8u)|(uint64_t)wex_read_u32_le(d+12u)<<32,aligned=0;
+    void *blob=NULL;
+    int bad=magic!=WEX_NR2_DESCRIPTOR_MAGIC||bytes!=196688u||!id||wex_read_u32_le(d+20u)||
+            at<WEX_ALIGN||(at&(WEX_ALIGN-1u))||wex_aligned_size(bytes,&aligned)||
+            posix_memalign(&blob,WEX_ALIGN,(size_t)aligned)||q38_wex_read(fd,blob,(int64_t)aligned,(int64_t)at)||
+            coli_wex_register_wnr4_i4_model((const unsigned char*)blob,bytes,&got)||got!=id;
+    if(blob)compat_aligned_free(blob);
+    if(bad)q38_mx4_refuse(path,"its WNM4-I4 model does not load");
+}
+
+/* WNR4-MX: the container's WNM4 model blob, registered with CPU & CUDA helper. */
+static void q38_wex_wnr4_model(int fd,const unsigned char *page,const char *path) {
+    const unsigned char *d=page+WEX_NR2_DESCRIPTOR_OFFSET;
+    uint32_t magic=wex_read_u32_le(d),bytes=wex_read_u32_le(d+4u),id=wex_read_u32_le(d+16u),got=0;
+    uint64_t at=(uint64_t)wex_read_u32_le(d+8u)|(uint64_t)wex_read_u32_le(d+12u)<<32,aligned=0;
+    void *blob=NULL;
+    int bad=magic!=WEX_NR2_DESCRIPTOR_MAGIC||!bytes||bytes>WEX4_MAX_DECODED||!id||wex_read_u32_le(d+20u)||
+            at<WEX_ALIGN||(at&(WEX_ALIGN-1u))||wex_aligned_size(bytes,&aligned)||
+            posix_memalign(&blob,WEX_ALIGN,(size_t)aligned)||q38_wex_read(fd,blob,(int64_t)aligned,(int64_t)at)||
+            coli_wex_register_wnr4_model((const unsigned char*)blob,bytes,&got)||got!=id;
+    if(blob)compat_aligned_free(blob);
+    if(bad)q38_mx4_refuse(path,"its WNM4 model does not load");
+}
+
+/* One entry is this model's MXFP4 record: raw (codec 0), codec 5 (WNR3) or codec 8 (WNR4)
+ * (wex_validate_table / wex4_open has checked its place in the file and its size against its codec). */
 static int q38_wex_entry_ok(const WexEntry *e,const Cfg *c,const int64_t scale_off[3],
-                            const int64_t weight_off[3],int64_t raw,int64_t record,int nr3) {
+                            const int64_t weight_off[3],int64_t raw,int64_t record,int nr3,int nr4) {
     uint64_t r=0,a=0;
     int raw_ok=!e->flags&&e->total_bytes==(uint32_t)record;
     int nr3_ok=nr3&&e->flags==WEX_ENTRY_NEURAL_RANS3&&e->total_bytes<(uint32_t)record;
-    if(!(raw_ok||nr3_ok)||wex_entry_raw_sizes(e,&r,&a)||(int64_t)r!=raw||(int64_t)a!=record)return 0;
+    int nr4_ok=nr4&&e->flags==WEX_ENTRY_WNR4&&e->total_bytes<(uint32_t)record;
+    if(!(raw_ok||nr3_ok||nr4_ok)||wex_entry_raw_sizes(e,&r,&a)||(int64_t)r!=raw||(int64_t)a!=record)return 0;
     static const int slot_of[3]={0,2,1};
     for(int w=0;w<3;w++){
         int k=slot_of[w];
@@ -405,12 +504,12 @@ static void q38_mx4_attach_wex(Model *m,Q38Int4Experts *x,const char *path) {
     if(fd<0)q38_mx4_refuse(path,"cannot be opened");
     unsigned char *page,*table;size_t table_bytes;int64_t file_bytes;
     if(q38_wex_manifest(fd,c,&page,&table,&table_bytes,&file_bytes,&x->wex4,x->mx?NULL:m->prefix))
-        q38_mx4_refuse(path,x->mx?"is not a WEX1 or WNR3 container of this model's layers and experts "
+        q38_mx4_refuse(path,x->mx?"is not a WEX1, WNR3 or WNR4 container of this model's layers and experts "
                                   "(WEX2, palette and WNR/WNR2 records are not read here)":
                                   "is not a WEX4 container of this model's int4-g64 experts (Q38_EXPERT_INT4=1: "
-                                  "one RAW record of the sidecar's six tensors per expert, wex4_convert.py --experts int4)");
+                                  "one RAW or WNR4-I4 record of the sidecar's six tensors per expert, wex4_convert.py --experts int4)");
     const WexHeader *h=(const WexHeader*)page;
-    x->wex_flags=h->flags;x->nr3=!!(h->flags&WEX_HEADER_NEURAL_RANS3);
+    x->wex_flags=h->flags;x->nr3=!!(h->flags&WEX_HEADER_NEURAL_RANS3);x->nr4=!!(h->flags&WEX_HEADER_WNR4);x->nr4_i4=!!(h->flags&WEX_HEADER_WNR4_I4);
     if(x->nr3){
         q38_wex_model(fd,page,path);
         if(coli_wex_container_refused(h->flags,"qwen38"))q38_mx4_refuse(path,"canonical-zero container refused");
@@ -418,16 +517,29 @@ static void q38_mx4_attach_wex(Model *m,Q38Int4Experts *x,const char *path) {
             fprintf(stderr,"[qwen38] WNR3 container without kaira_wex_cuda.dll (helper feature 16) next to the "
                            "engine: every miss decodes on the CPU (~33 MB/s, a test path)\n");
     }
+    if(x->nr4){
+        q38_wex_wnr4_model(fd,page,path);
+        if(coli_wex_container_refused(h->flags,"qwen38"))q38_mx4_refuse(path,"canonical-zero container refused");
+        if(!coli_wex_cuda_nr4_available())
+            fprintf(stderr,"[qwen38] WNR4 container without kaira_wex_cuda.dll (helper feature 64) next to the "
+                           "engine: every miss decodes on the CPU (a test path)\n");
+    }
+    if(x->nr4_i4){
+        q38_wex_i4_model(fd,page,path);
+        if(!coli_wex_cuda_nr4_i4_available())
+            fprintf(stderr,"[qwen38] WNR4-I4 container without kaira_wex_cuda.dll (helper feature 128) next to the "
+                           "engine: every miss decodes on the CPU\n");
+    }
     const WexEntry *entries=(const WexEntry*)table;
     for(int layer=m->range_begin;layer<m->range_end;layer++)
         for(int expert=0;expert<c->experts;expert++)
             if(x->mx?!q38_wex_entry_ok(&entries[(int64_t)layer*c->experts+expert],c,x->mx_scale_off,x->mx_weight_off,
-                                       x->mx_raw,x->record_bytes,x->nr3):
+                                       x->mx_raw,x->record_bytes,x->nr3,x->nr4):
                      !entries[(int64_t)layer*c->experts+expert].total_bytes){   /* int4: the manifest checked the rest */
                 char why[200];
                 snprintf(why,sizeof why,"layer %d expert %d is missing or is not one %s record of %lld bytes%s",
                          layer,expert,x->mx?"MXFP4":"int4-g64",(long long)(x->mx?x->mx_raw:x->record_bytes),
-                         x->mx?" (codec 0, or codec 5 in a WNR3 container)":"");
+                         x->mx?" (codec 0, codec 5 in WNR3, or codec 8 in WNR4)":"");
                 q38_mx4_refuse(path,why);
             }
     x->wex_fd[0]=fd;x->wex_n=1;
@@ -489,7 +601,7 @@ static void q38_mx4_attach_wex(Model *m,Q38Int4Experts *x,const char *path) {
     const char *stripe=q38_mx4_env("COLI_WEX_STRIPE");
     x->wex_stripe=x->wex_n>1&&stripe&&stripe[0]=='1';
     fprintf(stderr,"[qwen38] %s experts from %s %s: %lld-byte records, direct reads, %d drive(s)",x->mx?"MXFP4":"int4-g64",
-            x->wex4?(x->nr3?"WEX4 (WNR3 records)":"WEX4"):x->nr3?"WNR3":"WEX1",path,(long long)x->record_bytes,x->wex_n);
+            x->wex4?(x->nr4?"WEX4 (WNR4 records)":x->nr3?"WEX4 (WNR3 records)":x->nr4_i4?"WEX4 (WNR4-I4 records)":"WEX4"):x->nr3?"WNR3":"WEX1",path,(long long)x->record_bytes,x->wex_n);
     for(int r=0;r<x->wex_n&&x->wex_n>1;r++)fprintf(stderr,"%s%.0f%%",r?" ":" split ",100.0*w[r]/sum);
     if(x->wex_stripe)fprintf(stderr,", a lone miss striped over two drives (COLI_WEX_STRIPE=1)");
     fprintf(stderr,"\n");
@@ -581,10 +693,113 @@ static uint8_t *q38_mx4_record(const Slot *slot) {
 static const WexEntry *q38_mx4_entry(const Model *m,int layer,int expert) {
     return &m->x4->wex_entry[(int64_t)layer*m->c.experts+expert];
 }
-/* A WNR3 record read into its slab's tail becomes the raw slab in place (helper or CPU). */
+/* Non-zero while q38cc_dm_serve is serving a CUDA-chain hybrid layer whose GPU stream
+ * is spinning in cc_wait_host: WEX demand misses must decode on the CPU without invoking
+ * kaira_wex_cuda.dll on Device 0 (which would deadlock the spinning stream under WDDM). */
+static int g_q38_dm_cpu_decode;
+
+/* A WNR3, WNR4 or WNR4-I4 record read into its slab's tail becomes the raw slab in place (helper or CPU). */
 static void q38_mx4_decode(Model *m,int layer,int expert,uint8_t *record) {
-    if(coli_wex_decode_record(q38_mx4_entry(m,layer,expert),record,(size_t)m->x4->record_bytes)){
-        fprintf(stderr,"[qwen38] WNR3 record of layer %d expert %d does not decode (corrupt container)\n",layer,expert);
+    const WexEntry *e=q38_mx4_entry(m,layer,expert);
+    const int cpu_only=__atomic_load_n(&g_q38_dm_cpu_decode,__ATOMIC_ACQUIRE)>0;
+    if(e->flags==WEX_ENTRY_WNR4_I4){
+        const Cfg *c=&m->c;
+        const uint32_t rows[3]={(uint32_t)c->inter,(uint32_t)c->inter,(uint32_t)c->hidden};
+        const uint32_t cols[3]={(uint32_t)c->hidden,(uint32_t)c->hidden,(uint32_t)c->inter};
+        size_t tail=wex_record_read_offset(e);
+        const unsigned char *rec_ptr=record+tail;
+        size_t tot=e->total_bytes;
+        uint32_t owner=e->scale_offsets[0];
+        unsigned char *dst_ptr=record;
+        int st=-1;
+        if(cpu_only){
+#ifndef COLI_SEGMENT_ADAPTER
+            Wnr4I4Geo geo;
+            const Wnr4I4Model *im=(tot>=WNR4_HEADER_BYTES)?wex_wnr4_i4_find(wex_read_u32_le(rec_ptr+4u),NULL):NULL;
+            if(im&&!wnr4_i4_geo(&geo,3u,rows,cols,0u)&&geo.raw<=wex4_align((uint64_t)m->x4->record_bytes)){
+                static __thread unsigned char *i4_tmp; static __thread size_t i4_cap;
+                if(i4_cap<(size_t)geo.raw){
+                    unsigned char *nb=(unsigned char*)realloc(i4_tmp,(size_t)geo.raw);
+                    if(nb){ i4_tmp=nb; i4_cap=(size_t)geo.raw; }
+                }
+                if(i4_cap>=(size_t)geo.raw){
+                    int nth = 4;
+#ifdef _OPENMP
+                    if(omp_in_parallel()) nth = 1;
+                    else { int mt = omp_get_max_threads(); nth = mt > 16 ? 16 : (mt < 4 ? 4 : mt); }
+#endif
+                    uint32_t err=wnr4_i4_decode(im,&geo,rec_ptr,tot,owner,i4_tmp,nth);
+                    if(!err){ memcpy(dst_ptr,i4_tmp,(size_t)geo.raw); st=0; }
+                }
+            }
+#else
+            coli_wex_decode_wnr4_i4_batch_to_host(1,3u,rows,cols,0u,&rec_ptr,&tot,&owner,-1,&dst_ptr,&st);
+#endif
+        } else {
+            st=coli_wex_decode_wnr4_i4_record(3u,rows,cols,0u,rec_ptr,tot,owner,dst_ptr,
+                                              (size_t)wex4_align((uint64_t)m->x4->record_bytes));
+        }
+        if(st){
+            fprintf(stderr,"[qwen38] WNR4-I4 record of layer %d expert %d does not decode (corrupt container)\n",layer,expert);
+            exit(1);
+        }
+        return;
+    }
+#ifndef COLI_SEGMENT_ADAPTER
+    if(cpu_only){
+        size_t cap=(size_t)m->x4->record_bytes;
+        size_t at=wex_record_read_offset(e);
+        int err=-1;
+        if(wex_entry_is_wnr4(e)){
+            const Wnr4Model *wm=(at&&at<=cap&&e->total_bytes>=WNR4_HEADER_BYTES&&e->total_bytes<=cap-at)
+                                ? wex_wnr4_find(wex_read_u32_le(record+at+4u),NULL) : NULL;
+            Wnr4Geo geo; uint64_t raw=0, aligned_raw=0;
+            if(wm&&!wex_entry_raw_sizes(e,&raw,&aligned_raw)&&aligned_raw<=cap&&!wex_wnr4_geo_kind(e,wm->kind,&geo)){
+                /* Copy the smaller compressed record (~1.6 MB) into scratch so wnr4_decode writes
+                 * directly into `record` (~3.5-5 MB) with zero post-decode memcpy. */
+                static __thread unsigned char *comp_tmp; static __thread size_t comp_cap;
+                const size_t cbytes = (size_t)e->total_bytes;
+                if(comp_cap < cbytes){
+                    unsigned char *nb=(unsigned char*)realloc(comp_tmp, cbytes);
+                    if(nb){ comp_tmp=nb; comp_cap=cbytes; }
+                }
+                if(comp_cap >= cbytes){
+                    memcpy(comp_tmp, record+at, cbytes);
+                    int nth = 4;
+#ifdef _OPENMP
+                    if(omp_in_parallel()) nth = 1;
+                    else { int mt = omp_get_max_threads(); nth = mt > 16 ? 16 : (mt < 4 ? 4 : mt); }
+#endif
+                    uint32_t r=wnr4_decode(wm,&geo,comp_tmp,cbytes,wex_read_u32_le(comp_tmp+8u),record,nth);
+                    if(!r) err=0;
+                }
+            }
+        } else if(wex_entry_nr_model(e)){
+            const WexNr2Model *nm=(at&&at<=cap&&e->total_bytes>=WEX_NR2_HEADER_BYTES&&e->total_bytes<=cap-at)
+                                  ? wex_nr2_find(wex_read_u32_le(record+at+4u),NULL) : NULL;
+            if(nm){
+                if(e->flags==WEX_ENTRY_NEURAL_RANS3){
+                    const WexFastModel *tables=wex_fast_models[nm-wex_nr2_models];
+                    if(tables&&wex_fast_wanted()){
+                        static const WexFastOptions one={1,1,WEX_FAST_LANES,1};
+                        err=wex_fast_decode_record(e,record,cap,nm,tables,&one);
+                    } else err=wex_decode_nr2_record(e,record,cap,nm);
+                } else err=wex_decode_nr2_record(e,record,cap,nm);
+            }
+        } else {
+            err=wex_decode_record(e,record,cap);
+        }
+        if(err){
+            fprintf(stderr,"[qwen38] %s record of layer %d expert %d does not decode on CPU (corrupt container)\n",
+                    e->flags==WEX_ENTRY_WNR4?"WNR4":"WNR3",layer,expert);
+            exit(1);
+        }
+        return;
+    }
+#endif
+    if(coli_wex_decode_record(e,record,(size_t)m->x4->record_bytes)){
+        fprintf(stderr,"[qwen38] %s record of layer %d expert %d does not decode (corrupt container)\n",
+                e->flags==WEX_ENTRY_WNR4?"WNR4":"WNR3",layer,expert);
         exit(1);
     }
 }
@@ -593,7 +808,7 @@ static void q38_mx4_decode(Model *m,int layer,int expert,uint8_t *record) {
  * distinct slot, and a read is positional. defer = 1 leaves a WNR3 record undecoded in the
  * slab's tail for the load wave's single helper call (q38_mx4_decode_wave). alone = 1: no other
  * miss reads beside this one, so COLI_WEX_STRIPE may give it a second drive. */
-static void q38_mx4_load(Model *m,int layer,int expert,Slot *slot,int defer,int alone) {
+static void q38_mx4_load_ex(Model *m,int layer,int expert,Slot *slot,int defer,int alone,uint8_t *comp_dst) {
     Q38Int4Experts *x=m->x4;
     if(!slot->int4_slab||slot->int4_slab_bytes!=x->record_bytes){
         q38_slab_unpin(slot);
@@ -608,12 +823,13 @@ static void q38_mx4_load(Model *m,int layer,int expert,Slot *slot,int defer,int 
         int64_t at=(int64_t)layer*m->c.experts+expert;
         const WexEntry *e=q38_mx4_entry(m,layer,expert);
         size_t tail=wex_record_read_offset(e);
+        uint8_t *rd_buf=(comp_dst&&defer&&e->flags&&e->flags!=WEX_ENTRY_WNR4_I4)?comp_dst:(record+tail);
         uint32_t h=(uint32_t)at*2654435761u;int hv=(int)((h>>16)&255),r=0;
         while(hv>=x->wex_cut[r])r++;
         int s=(r+1)%x->wex_n;
         int64_t cut=alone&&x->wex_stripe?q38_wex_stripe_cut(x->wex_cut,r,s,(int64_t)e->total_bytes):0;
-        int bad=cut?q38_wex_read2(x->wex_fd[r],x->wex_fd[s],record+tail,(int64_t)e->total_bytes,cut,(int64_t)e->file_offset):
-                    q38_wex_read(x->wex_fd[r],record+tail,e->total_bytes,(int64_t)e->file_offset)?1:0;
+        int bad=cut?q38_wex_read2(x->wex_fd[r],x->wex_fd[s],rd_buf,(int64_t)e->total_bytes,cut,(int64_t)e->file_offset):
+                    q38_wex_read(x->wex_fd[r],rd_buf,e->total_bytes,(int64_t)e->file_offset)?1:0;
         if(bad){
             int drive=bad==2?s:r;int64_t where=(int64_t)e->file_offset+(bad==2?cut:0);   /* the half that failed */
             unsigned long code=0;
@@ -626,7 +842,7 @@ static void q38_mx4_load(Model *m,int layer,int expert,Slot *slot,int defer,int 
         unsigned char layout=cut?2u:1u;   /* a striped read takes its tail from another drive */
         if(x->wex_sha&&!(__atomic_load_n(&x->wex_seen[at],__ATOMIC_RELAXED)&layout)){
             unsigned char digest[32];
-            wex4_sha256(record+tail,e->total_bytes,digest);
+            wex4_sha256(rd_buf,e->total_bytes,digest);
             if(memcmp(digest,x->wex_sha+(size_t)at*32u,32u)){
                 fprintf(stderr,"[qwen38] WEX4 record of layer %d expert %d (drive %d%s) does not match its SHA-256 "
                                "(COLI_WEX_VERIFY=1): corrupt container\n",layer,expert,r,cut?", striped":"");
@@ -635,9 +851,18 @@ static void q38_mx4_load(Model *m,int layer,int expert,Slot *slot,int defer,int 
             __atomic_fetch_or(&x->wex_seen[at],layout,__ATOMIC_RELAXED);
         }
         if(!e->flags)return;
-        if(!wex_nr3_owner_ok(e,record+tail,(uint32_t)layer,(uint32_t)expert,x->wex_flags)){
-            fprintf(stderr,"[qwen38] WNR3 record at layer %d expert %d belongs to another expert (corrupt container)\n",
-                    layer,expert);exit(1);
+        if(e->flags==WEX_ENTRY_WNR4_I4){
+            if(e->total_bytes<64u||wex_read_u32_le(rd_buf)!=0x34524e57u||
+               wex_read_u32_le(rd_buf+8u)!=e->scale_offsets[0]||rd_buf[12u]!=3u||rd_buf[13u]!=0u){
+                fprintf(stderr,"[qwen38] WNR4-I4 record at layer %d expert %d header/owner mismatch (corrupt container)\n",
+                        layer,expert);exit(1);
+            }
+            if(!defer)q38_mx4_decode(m,layer,expert,record);
+            return;
+        }
+        if(!wex_nr3_owner_ok(e,rd_buf,(uint32_t)layer,(uint32_t)expert,x->wex_flags)){
+            fprintf(stderr,"[qwen38] %s record at layer %d expert %d belongs to another expert (corrupt container)\n",
+                    e->flags==WEX_ENTRY_WNR4?"WNR4":"WNR3",layer,expert);exit(1);
         }
         if(!defer)q38_mx4_decode(m,layer,expert,record);
         return;
@@ -651,37 +876,186 @@ static void q38_mx4_load(Model *m,int layer,int expert,Slot *slot,int defer,int 
                                   "pread Qwen3.8 Quark MXFP4 expert");
         }
 }
-
-/* 1 when a load wave of n misses reads every WNR3 record first and decodes them all in one
- * helper call (feature 32) */
-static int q38_mx4_wave(const Model *m,int n) {
-    return n>1&&m->x4&&m->x4->mx&&m->x4->nr3&&coli_wex_cuda_nr3_available()&&coli_wex_cuda_batch_host_available();
+static void q38_mx4_load(Model *m,int layer,int expert,Slot *slot,int defer,int alone) {
+    q38_mx4_load_ex(m,layer,expert,slot,defer,alone,NULL);
 }
 
-/* The wave's decode: each record sits in its own slot's tail, and the helper copies it to the
- * device before it copies the slab back over it (one lane's streams, in order). A record the
- * helper did not decode may have a half-written slab: it is read and decoded again alone.
- * shortcut: device 0 and pageable slabs (the helper blocks while it queues); pin the slots
- * (coli_wex_cuda_host_register) or pick the tier's card when the speed A/B shows it matters. */
-static void q38_mx4_decode_wave(Model *m,int layer,int n,const int *experts,Slot *const *slots) {
+/* 1 when a load wave of n misses reads every WNR3, WNR4 or WNR4-I4 record first and decodes them all in one
+ * helper call (feature 32 for WNR3, feature 64+32 for WNR4, feature 128 for WNR4-I4) */
+static int q38_mx4_wave(const Model *m,int n) {
+    if(n<=1||!m->x4)return 0;
+    if(__atomic_load_n(&g_q38_dm_cpu_decode,__ATOMIC_ACQUIRE)>0){
+        /* Under CUDA chain WDDM spin, batch CPU WNR4-MX misses outside the read parallel region
+         * so wnr4_decode_batch() uses all CPU cores instead of starving cores at nth=1. */
+        return m->x4->mx && m->x4->nr4;
+    }
+    if(m->x4->mx){
+        if(m->x4->nr4)return coli_wex_cuda_nr4_available()&&coli_wex_cuda_batch_host_available();
+        return m->x4->nr3&&coli_wex_cuda_nr3_available()&&coli_wex_cuda_batch_host_available();
+    }
+    return m->x4->nr4_i4&&coli_wex_cuda_nr4_i4_available();
+}
+
+/* Multi-layer wave decode: layers != NULL gives each item's layer, else all belong to `layer`.
+ * Each record sits in its own slot's tail, and the helper copies it to the device before it
+ * copies the slab back over it (one lane's streams, in order). A record the helper did not
+ * decode may have a half-written slab: it is read and decoded again alone. */
+static void q38_mx4_decode_wave_ex(Model *m,int layer,const int *layers,int n,const int *experts,Slot *const *slots,uint8_t *const *comp_src) {
+    if(m->x4&&m->x4->nr4_i4){
+        static int said_i4;
+        if(!__atomic_exchange_n(&said_i4,1,__ATOMIC_RELAXED))
+            fprintf(stderr,"[qwen38] WNR4-I4: each load wave's records decode on the GPU in one helper call (feature 128)\n");
+        const Cfg *c=&m->c;
+        const uint32_t rows[3]={(uint32_t)c->inter,(uint32_t)c->inter,(uint32_t)c->hidden};
+        const uint32_t cols[3]={(uint32_t)c->hidden,(uint32_t)c->hidden,(uint32_t)c->inter};
+        const unsigned char *rec_stk[64];
+        size_t tot_stk[64];
+        uint32_t own_stk[64];
+        unsigned char *dst_stk[64];
+        int st_stk[64],job_stk[64];
+        const int heap=n>64;
+        const unsigned char **records=heap?(const unsigned char**)calloc((size_t)n,sizeof(*records)):rec_stk;
+        size_t *totals=heap?(size_t*)calloc((size_t)n,sizeof(*totals)):tot_stk;
+        uint32_t *owners=heap?(uint32_t*)calloc((size_t)n,sizeof(*owners)):own_stk;
+        unsigned char **dst=heap?(unsigned char**)calloc((size_t)n,sizeof(*dst)):dst_stk;
+        int *status=heap?(int*)calloc((size_t)n,sizeof(*status)):st_stk;
+        int *job=heap?(int*)calloc((size_t)n,sizeof(*job)):job_stk,k=0;
+        if(!records||!totals||!owners||!dst||!status||!job){fprintf(stderr,"OOM WNR4-I4 decode wave\n");exit(1);}
+        for(int i=0;i<n;i++){
+            int li=layers?layers[i]:layer;
+            const WexEntry *e=q38_mx4_entry(m,li,experts[i]);
+            if(e->flags!=WEX_ENTRY_WNR4_I4)continue;
+            uint8_t *record=q38_mx4_record(slots[i]);
+            records[k]=record+wex_record_read_offset(e);totals[k]=e->total_bytes;
+            owners[k]=e->scale_offsets[0];dst[k]=record;job[k++]=i;
+        }
+        for(int j=0;j<k;j++) status[j]=-1;
+        if(k&&coli_wex_decode_wnr4_i4_batch_to_host(k,3u,rows,cols,0u,records,totals,owners,0,dst,status))
+            for(int j=0;j<k;j++)
+                if(status[j]){
+                    int ji=job[j];
+                    q38_mx4_load(m,layers?layers[ji]:layer,experts[ji],slots[ji],0,0);
+                }
+        if(heap){free(records);free(totals);free(owners);free(dst);free(status);free(job);}
+        return;
+    }
+    if(__atomic_load_n(&g_q38_dm_cpu_decode,__ATOMIC_ACQUIRE)>0&&m->x4&&m->x4->mx&&m->x4->nr4){
+        /* CPU batch WNR4-MX decode across all OpenMP threads (avoids nth=1 starvation on multi-miss layers) */
+        const size_t cap=(size_t)m->x4->record_bytes;
+        static unsigned char *wave_comp; static size_t wave_comp_cap;
+        const unsigned char *rec_stk[64];
+        size_t tot_stk[64];
+        uint32_t own_stk[64], st_stk[64];
+        unsigned char *dst_stk[64];
+        int job_stk[64];
+        const int heap=n>64;
+        const unsigned char **recs=heap?(const unsigned char**)calloc((size_t)n,sizeof(*recs)):rec_stk;
+        size_t *totals=heap?(size_t*)calloc((size_t)n,sizeof(*totals)):tot_stk;
+        uint32_t *owners=heap?(uint32_t*)calloc((size_t)n,sizeof(*owners)):own_stk;
+        unsigned char **outs=heap?(unsigned char**)calloc((size_t)n,sizeof(*outs)):dst_stk;
+        uint32_t *st=heap?(uint32_t*)calloc((size_t)n,sizeof(*st)):st_stk;
+        int *job=heap?(int*)calloc((size_t)n,sizeof(*job)):job_stk;
+        if(!recs||!totals||!owners||!outs||!st||!job){fprintf(stderr,"OOM WNR4 CPU wave\n");exit(1);}
+        const Wnr4Model *wm=NULL;
+        Wnr4Geo geo;
+        int has_geo=0, k=0;
+        size_t need_comp=0;
+        if(!comp_src){
+            for(int i=0;i<n;i++){
+                int li=layers?layers[i]:layer;
+                const WexEntry *e=q38_mx4_entry(m,li,experts[i]);
+                if(wex_entry_is_wnr4(e)) need_comp+=(size_t)e->total_bytes;
+            }
+            if(need_comp>wave_comp_cap){
+                unsigned char *nb=(unsigned char*)realloc(wave_comp,need_comp);
+                if(nb){ wave_comp=nb; wave_comp_cap=need_comp; }
+            }
+        }
+        size_t comp_off=0;
+        for(int i=0;i<n;i++){
+            int li=layers?layers[i]:layer;
+            const WexEntry *e=q38_mx4_entry(m,li,experts[i]);
+            if(!e->flags) continue;
+            uint8_t *record=q38_mx4_record(slots[i]);
+            const unsigned char *src=comp_src?comp_src[i]:(record+wex_record_read_offset(e));
+            size_t at=comp_src?0:wex_record_read_offset(e);
+            const Wnr4Model *em=(wex_entry_is_wnr4(e)&&(comp_src||(at&&at<=cap&&e->total_bytes<=cap-at))&&e->total_bytes>=WNR4_HEADER_BYTES)
+                                ? wex_wnr4_find(wex_read_u32_le(src+4u),NULL) : NULL;
+            Wnr4Geo egeo; uint64_t raw=0, aligned_raw=0;
+            int ok=em&&!wex_entry_raw_sizes(e,&raw,&aligned_raw)&&aligned_raw<=cap&&!wex_wnr4_geo_kind(e,em->kind,&egeo);
+            if(ok&&!wm){ wm=em; geo=egeo; has_geo=1; }
+            else if(ok&&(em!=wm||memcmp(&geo,&egeo,sizeof(geo))!=0)) ok=0;
+            if(!ok||(!comp_src&&wave_comp_cap<comp_off+(size_t)e->total_bytes)){
+                q38_mx4_decode(m,li,experts[i],record);
+                continue;
+            }
+            if(!comp_src){
+                memcpy(wave_comp+comp_off,src,(size_t)e->total_bytes);
+                recs[k]=wave_comp+comp_off;
+                comp_off+=(size_t)e->total_bytes;
+            } else {
+                recs[k]=src;
+            }
+            totals[k]=(size_t)e->total_bytes;
+            owners[k]=wex_read_u32_le(recs[k]+8u);
+            outs[k]=record;
+            st[k]=WNR4_ERR_STRUCT;
+            job[k++]=i;
+        }
+        if(k&&has_geo){
+            int nth=4;
+#ifdef _OPENMP
+            int mt=omp_get_max_threads();
+            nth=mt>16?16:(mt<4?4:mt);
+#endif
+            if(wnr4_decode_batch(wm,&geo,k,recs,totals,owners,outs,st,nth)){
+                for(int j=0;j<k;j++)
+                    if(st[j]){
+                        int ji=job[j];
+                        q38_mx4_load(m,layers?layers[ji]:layer,experts[ji],slots[ji],0,0);
+                    }
+            }
+        }
+        if(heap){free(recs);free(totals);free(owners);free(outs);free(st);free(job);}
+        return;
+    }
+    const int use_scratch=comp_src!=NULL&&coli_wex_cuda_batch_host_scratch_available();
     static int said;
     if(!__atomic_exchange_n(&said,1,__ATOMIC_RELAXED))
-        fprintf(stderr,"[qwen38] WNR3: each load wave's records decode on the GPU in one helper call (feature 32)\n");
-    const WexEntry **entries=(const WexEntry**)calloc((size_t)n,sizeof(*entries));
-    const unsigned char **records=(const unsigned char**)calloc((size_t)n,sizeof(*records));
-    unsigned char **dst=(unsigned char**)calloc((size_t)n,sizeof(*dst));
-    int *status=(int*)calloc((size_t)n,sizeof(int)),*job=(int*)calloc((size_t)n,sizeof(int)),k=0;
-    if(!entries||!records||!dst||!status||!job){fprintf(stderr,"OOM WNR3 decode wave\n");exit(1);}
+        fprintf(stderr,"[qwen38] %s: each load wave's records decode on the GPU in one helper call (feature %s)\n",
+                m->x4&&m->x4->nr4?"WNR4":"WNR3",
+                m->x4&&m->x4->nr4?(use_scratch?"64+256":"64+32"):(use_scratch?"256":"32"));
+    const WexEntry *ent_stk[64];
+    const unsigned char *rec_stk[64];
+    unsigned char *dst_stk[64];
+    int st_stk[64],job_stk[64];
+    const int heap=n>64;
+    const WexEntry **entries=heap?(const WexEntry**)calloc((size_t)n,sizeof(*entries)):ent_stk;
+    const unsigned char **records=heap?(const unsigned char**)calloc((size_t)n,sizeof(*records)):rec_stk;
+    unsigned char **dst=heap?(unsigned char**)calloc((size_t)n,sizeof(*dst)):dst_stk;
+    int *status=heap?(int*)calloc((size_t)n,sizeof(int)):st_stk;
+    int *job=heap?(int*)calloc((size_t)n,sizeof(int)):job_stk,k=0;
+    if(!entries||!records||!dst||!status||!job){fprintf(stderr,"OOM WNR decode wave\n");exit(1);}
     for(int i=0;i<n;i++){
-        const WexEntry *e=q38_mx4_entry(m,layer,experts[i]);
+        int li=layers?layers[i]:layer;
+        const WexEntry *e=q38_mx4_entry(m,li,experts[i]);
         if(!e->flags)continue;
         uint8_t *record=q38_mx4_record(slots[i]);
-        entries[k]=e;records[k]=record+wex_record_read_offset(e);dst[k]=record;job[k++]=i;
+        entries[k]=e;records[k]=comp_src?comp_src[i]:(record+wex_record_read_offset(e));dst[k]=record;job[k++]=i;
     }
-    if(k&&coli_wex_cuda_decode_batch_to_host(k,entries,records,0,dst,status))
+    for(int j=0;j<k;j++) status[j]=-1;
+    int failed=k?(use_scratch?coli_wex_cuda_decode_batch_to_host_scratch(k,entries,records,0,dst,status)
+                             :coli_wex_cuda_decode_batch_to_host(k,entries,records,0,dst,status)):0;
+    if(failed)
         for(int j=0;j<k;j++)
-            if(status[j])q38_mx4_load(m,layer,experts[job[j]],slots[job[j]],0,0);
-    free(entries);free(records);free(dst);free(status);free(job);
+            if(status[j]){
+                int ji=job[j];
+                q38_mx4_load(m,layers?layers[ji]:layer,experts[ji],slots[ji],0,0);
+            }
+    if(heap){free(entries);free(records);free(dst);free(status);free(job);}
+}
+static void q38_mx4_decode_wave(Model *m,int layer,int n,const int *experts,Slot *const *slots) {
+    q38_mx4_decode_wave_ex(m,layer,NULL,n,experts,slots,NULL);
 }
 
 static void q38_mx4_free(Q38Int4Experts *x) {

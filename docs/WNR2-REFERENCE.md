@@ -255,7 +255,7 @@ WNR2 is a lossless entropy coding of MXFP4 MoE expert records (FP4 E2M1 weights 
 | 4 | NR2 | wex_cuda_register_model; decode_to_host and decode_to_device accept codec 4 |
 | 8 | BATCH | wex_cuda_decode_batch_to_device |
 
-  - On 2026-11-09 src returned 15. The 2026-10-20 helper (sha cac5348d...) reported 7, with no batch support. *(Later bits: 16 = WNR3, 32 = `wex_cuda_decode_batch_to_host`; the bridge in `c/tools/wex_cuda_bridge.cu` now returns 63.)*
+  - On 2026-11-09 src returned 15. The 2026-10-20 helper (sha cac5348d...) reported 7, with no batch support. *(Later bits: 16 = WNR3, 32 = `wex_cuda_decode_batch_to_host`, 64 = WNR4 kinds MX and NV, 128 = WNR4-I4, 256 = `wex_cuda_decode_batch_to_host_scratch`, 512 = WNR4-GG, 1024 = WNR4-I4 decoded straight into device buffers; their entry points are listed in [COLIBRI-INTEGRATION.md](COLIBRI-INTEGRATION.md), section 1. Before the `c/` sync of 2026-12-04 the bridge in `c/tools/wex_cuda_bridge.cu` returned 319 = 1 + 2 + 4 + 8 + 16 + 32 + 256, with 64 and 128 reserved for the helper of the maintainer's engine tree; since that sync it returns 2047 = 1 + 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256 + 512 + 1024, the value of the engine tree's helper ([reports/c-mirror-sync-20261204.md](reports/c-mirror-sync-20261204.md)).)*
 - **Exported API**:
   - `unsigned wex_cuda_helper_abi(void)`; `unsigned wex_cuda_helper_features(void)`;
   - `int wex_cuda_decode_to_host(const WexEntry*, unsigned char *slab, size_t cap)`;
