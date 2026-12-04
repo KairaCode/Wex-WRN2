@@ -260,6 +260,74 @@ def test_wnr3_exact():
           f'rebuilt byte-identical through the fast and the reference decoder')
 
 
+def test_train_threads():
+    """wex4_convert train (a WNM2 model from safetensors), pack --threads N and unpack --sha-only, ported from the
+    unmerged glm53-kit branch (02b6b4a, c643a54) onto the fp8/int4/--extra converter."""
+    import contextlib
+    dll = os.path.join(WORK, 'wex_nr3_tools.dll')
+    # 1. the counts are build_nr3.py --train's: the same 4 experts give the model it made from their WEX1 container
+    synth = os.path.join(WORK, 'synth', 'model.safetensors')
+    ident, picks = conv.train(os.path.join(WORK, 'synth_train.wnm2'), [synth], dll, 'deepseek', 80, 1)
+    assert picks == [(0, e) for e in range(4)]
+    trained, built = (open(os.path.join(WORK, f), 'rb').read() for f in ('synth_train.wnm2', 'synth.wnm2'))
+    assert trained == built, 'train from safetensors differs from build_nr3.py --train on the WEX1 container of the same experts'
+    # 2. deterministic for a fixed seed, on any thread count; the seed and --spread are used; its record
+    small = os.path.join(WORK, 'prof', 'qwen38', 'model.safetensors')
+    models, samples = {}, {}
+    for threads, spread in ((1, False), (3, False), (1, False), (2, True), (4, True)):
+        out = os.path.join(WORK, f'q38_t{threads}_{int(spread)}.wnm2')
+        ident, picks = conv.train(out, [small], dll, 'qwen38', 4, 7, threads=threads, spread=spread)
+        models.setdefault(spread, set()).add(open(out, 'rb').read())
+        samples.setdefault(spread, set()).add(tuple(picks))
+        assert wex4.wnm2_id(open(out, 'rb').read()) == ident and len(picks) == 4
+        record = json.load(open(out + '.json', encoding='utf-8'))
+        assert record == {'model_id': f'{ident:08x}', 'profile': 'qwen38', 'sample': 4, 'seed': 7, 'spread': spread,
+                          'cz': False, 'experts': [f'{L}:{e}' for L, e in picks], 'sources': ['model.safetensors']}, record
+    assert all(len(models[k]) == 1 and len(samples[k]) == 1 for k in models), 'train depends on the thread count or the run'
+    assert {L for L, _ in next(iter(samples[True]))} == {0, 1}
+    assert len({tuple(conv.sample_experts([(L, e) for L in range(2) for e in range(3)], 4, seed)) for seed in range(20)}) > 1
+    assert conv.sample_experts([(1, 2), (0, 5), (0, 1), (3, 3)], 2, 9) == conv.sample_experts([(3, 3), (0, 1), (0, 5), (1, 2)], 2, 9)
+    grid = [(L, e) for L in range(3, 45) for e in range(288)]
+    spread = conv.sample_experts(grid, 80, 20261116, spread=True)
+    assert len(spread) == 80 == len(set(spread)) and {L for L, _ in spread} == set(range(3, 45)), 'spread: every layer'
+    assert spread == conv.sample_experts(list(reversed(grid)), 80, 20261116, spread=True)
+    assert conv.sample_experts([(1, 0), (1, 1), (2, 0)], 2, 3, spread=True) in ([(1, 0), (2, 0)], [(1, 1), (2, 0)])
+    assert rejected(conv.train, os.path.join(WORK, 'none.wnm2'), [small], dll, 'deepseek')   # no expert under that profile
+    assert rejected(conv.sample_experts, grid, 0, 1)
+    # 3. pack --threads N: the same bytes and root as --threads 1, WNR3 records included, both readers agree
+    nr3 = conv.Nr3(dll, os.path.join(WORK, 'q38_t1_0.wnm2'), False)
+    roots, files = {}, {}
+    for threads in (1, 4, 2):
+        out = os.path.join(WORK, f'q38_t{threads}.wex4')
+        report = {}
+        roots[threads] = conv.pack(out, [small], C, 'nr3', nr3, family='qwen38', report=report, threads=threads)
+        files[threads] = open(out, 'rb').read()
+        assert report == {'expert_records': 6, 'experts_as_tensors': 0}, report
+    assert len(set(roots.values())) == 1 and len(set(files.values())) == 1, 'pack --threads changes the file'
+    rd = wex4.Reader(io.BytesIO(files[1]), C)
+    assert any(r[3] == wex4.CODEC_WNR3 for r in rd.records if r[4] & wex4.REC_EXPERT), 'no WNR3 record: the threads were not used'
+    assert C.check(files[1], 3, True) == CREF.check(files[1], 3, True) == (0, wex4.check(files[1], True, C))
+    assert rejected(conv.pack, os.path.join(WORK, 'q38_t0.wex4'), [small], C, 'nr3', nr3, 64 << 20, 'qwen38', None, False, (), 0)
+    # 4. unpack --sha-only writes nothing and reports the digests of a full unpack (plain, --extra, value-exact)
+    for name, expect_ok in (('q38_t4.wex4', True), ('fp8_full.wex4', True), ('tiny_nr3_cz.wex4', False)):
+        full, sha = {}, {}
+        back, none = os.path.join(WORK, 'sha_back'), os.path.join(WORK, 'sha_none')
+        shutil.rmtree(back, ignore_errors=True)
+        shutil.rmtree(none, ignore_errors=True)
+        got = conv.unpack(os.path.join(WORK, name), back, C, digests=full)
+        assert conv.unpack(os.path.join(WORK, name), none, C, sha_only=True, digests=sha) == got
+        assert not os.path.exists(none) and sha == full and all(ok == expect_ok for f, ok in got if f.endswith('.safetensors'))
+        assert all(conv.file_sha256(os.path.join(back, f)) == full[f] for f, _ in got), name
+    assert full and rejected(conv.unpack, os.path.join(WORK, 'q38_t4.wex4'), None, C)
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        assert conv.main(['wex4_convert.py', 'unpack', os.path.join(WORK, 'q38_t4.wex4'), '--sha-only', '--dll',
+                          os.path.join(WORK, 'wex4_tools.dll')]) == 0
+    assert text.getvalue() == f'model.safetensors {conv.file_sha256(small)} sha256 identical\n', text.getvalue()
+    print(f'train from safetensors = build_nr3.py --train (4 experts), the same model for threads 1/2/3/4 and --spread; '
+          f'pack --threads 1/2/4: the same {len(files[1])} B file and root; unpack --sha-only: no file, the same digests')
+
+
 def st_tensors(path):
     """{name: (dtype, shape, bytes)} of a safetensors file."""
     _, start, tensors = conv.st_index(path)
@@ -1539,6 +1607,7 @@ def main():
     upgraded = test_upgrade()
     test_wnr3_exact()
     test_profiles()
+    test_train_threads()
     test_store()
     nv = test_wnr4_dynamic()
     hostile = test_hostile(generic)

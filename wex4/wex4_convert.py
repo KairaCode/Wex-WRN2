@@ -5,8 +5,9 @@
   pack      safetensors -> WEX4. The source headers are kept verbatim, so unpack rebuilds every
             source file with the same SHA-256 (unless the container is value-exact).
       python -I wex4_convert.py pack OUT.wex4 SRC.safetensors [SRC2 ...] [--dll wex4_tools.dll]
-             [--experts raw|nr3 [--names PROFILE] --nr3-dll wex_nr3_tools.dll --model FILE.wnm2 [--cz]] [--part-mib 64]
-             [--experts fp8 [--experts-only]] [--experts int4] [--extra FILE ...]
+             [--experts raw|nr3 [--names PROFILE] --nr3-dll wex_nr3_tools.dll --model FILE.wnm2 [--cz] [--threads N]]
+             [--part-mib 64] [--experts fp8 [--experts-only]] [--experts int4] [--extra FILE ...]
+            --threads N: the WNR3 records encoded and checked on N threads ahead of the writer (the same file for any N).
             --experts fp8: each Qwen3.8 block-FP8 routed expert (model.[language_model.]layers.L.mlp.experts.E,
             gate/up/down_proj weight + weight_scale_inv) is one RAW record: the three F8_E4M3 weights back to back,
             then their three scales. Not EXPERT-flagged (that flag is the MXFP4 slab), no expert grid: a reader
@@ -15,10 +16,18 @@
             .weight and .weight.qs, six contiguous tensors) becomes one RAW record, not flagged EXPERT either.
             --extra FILE: a small UTF-8 file kept verbatim in the metadata (e.g. the sidecar's index.json); unpack
             writes it back, checked against its SHA-256.
+  train     safetensors -> a WNM2 model for pack --experts nr3, from a seeded sample of the MXFP4 routed experts
+            (the statistics c/tools/build_nr3.py --train collects from a WEX1 container; no container needed).
+            Also writes OUT.wnm2.json: the profile, sample, seed and the experts it was trained on.
+      python -I wex4_convert.py train OUT.wnm2 SRC.safetensors [SRC2 ...] --nr3-dll wex_nr3_tools.dll
+             [--names PROFILE] [--sample 80] [--seed 20261116] [--spread] [--cz] [--threads N]
+            --spread: the sample spread over every layer (per layer, then at even steps), else drawn at large.
+            The same sources, profile, sample, seed and --spread give the same model on any machine and thread count.
   check     every tensor of a container byte-compared with the same tensor of the source safetensors.
       python -I wex4_convert.py check IN.wex4 SRC.safetensors [SRC2 ...] [--dll wex4_tools.dll]
-  unpack    WEX4 -> the source safetensors files, each checked against its recorded SHA-256.
-      python -I wex4_convert.py unpack IN.wex4 OUT_DIR [--dll wex4_tools.dll]
+  unpack    WEX4 -> the source safetensors files, each checked against its recorded SHA-256; prints each file's
+            SHA-256. --sha-only rebuilds every file into its SHA-256 only and writes nothing (OUT_DIR optional).
+      python -I wex4_convert.py unpack IN.wex4 OUT_DIR [--dll wex4_tools.dll] [--sha-only]
   upgrade   WEX1 (raw) or WEX3/WNR3 expert container -> WEX4, in place and non-destructive: the records
             stay where they are, the old header page and table are kept as hashed blobs, the index is appended.
       python -I wex4_convert.py upgrade FILE.wex [--names PROFILE]
@@ -32,6 +41,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import struct
 import sys
@@ -132,9 +142,13 @@ def _unique(pairs):
 
 
 def st_index(path, data_check=True):
-    """Strict safetensors header: (header bytes, data start, [(name, dtype, shape, begin, end)] in data order)."""
-    size = os.path.getsize(path)
-    with open(path, 'rb') as f:
+    """Strict safetensors header: (header bytes, data start, [(name, dtype, shape, begin, end)] in data order).
+    path may also be the bytes of a file that holds only its header (unpack, with data_check False)."""
+    if isinstance(path, bytes):
+        size, opened = len(path), io.BytesIO(path)
+    else:
+        size, opened = os.path.getsize(path), open(path, 'rb')
+    with opened as f:
         head = f.read(8)
         need(len(head) == 8, 'safetensors: no header length')
         n = struct.unpack('<Q', head)[0]
@@ -231,8 +245,84 @@ def expert_entry(scales, weights):
                       *offsets, 0)
 
 
+def _reader(path, start, begin, end):
+    def read():
+        with open(path, 'rb') as f:
+            f.seek(start + begin)
+            return f.read(end - begin)
+    return read
+
+
+def find_experts(indexed, family):
+    """The MXFP4 routed experts of indexed safetensors files [(path, data start, st_index tensors)] under a naming
+    profile: ({(layer, expert): {(matrix, is weight): (Tensor, read)}} of the experts that become expert records,
+    [(layer, expert)] of the experts that stay ordinary tensors). The rules are pack's (its docstring); an expert
+    whose tensors are all MXFP4 but do not form a slab is refused here."""
+    need(family in PROFILES, f'unknown naming profile {family!r}: one of {", ".join(PROFILES)}')
+    pattern, (_, matrices, weight_suffix) = expert_pattern(family), PROFILES[family][:3]
+    expert_groups = {}
+    for path, start, tensors in indexed:
+        for name, dtype, shape, begin, end in tensors:
+            match = pattern.match(name)
+            if match:
+                key = (int(match[1]), int(match[2]))
+                part = (matrices.index(match[3].decode()), match[4].decode() == weight_suffix)
+                expert_groups.setdefault(key, {})[part] = (wex4.Tensor(name, dtype, shape, end - begin),
+                                                           _reader(path, start, begin, end))
+
+    def other_form(layer, expert, parts):
+        """True when a matrix has no weight tensor under the profile's suffix but has a plain '.weight' that is
+        not MXFP4 (an FP8 or float expert of a compressed-tensors export, with its scale as 'weight_scale')."""
+        if weight_suffix == 'weight':
+            return False
+        for m in range(3):
+            if (m, True) not in parts:
+                name = expert_name(family, layer, expert, m, True).rsplit('.', 1)[0] + '.weight'
+                if dtypes.get(name.encode(), 'U8') not in ('U8', 'I8'):
+                    return True
+        return False
+    dtypes = {name: dtype for _, _, tensors in indexed for name, dtype, *_ in tensors}
+    as_tensors = sorted(key for key, parts in expert_groups.items() if not mxfp4_dtypes(parts) or other_form(*key, parts))
+    for key in as_tensors:
+        del expert_groups[key]
+    for (layer, expert), parts in sorted(expert_groups.items()):
+        problem = mxfp4_slab(parts)
+        need(not problem, f'L{layer} E{expert}: {problem} under naming profile {family!r}')
+    return expert_groups, as_tensors
+
+
+def expert_slab(parts):
+    """(tensors in slab order: the three scales, then the three weights; legacy entry bytes; read() of the slab)
+    of one expert of find_experts."""
+    order = [parts[(m, False)] for m in range(3)] + [parts[(m, True)] for m in range(3)]
+    specs, reads = [s for s, _ in order], [r for _, r in order]
+    entry = expert_entry([s.shape for s in specs[:3]], [s.shape for s in specs[3:]])
+    return specs, entry, lambda: b''.join(r() for r in reads)
+
+
+class _Ahead:
+    """Jobs run ahead on a thread pool (the WNR3 encoder and its check run in C, outside the GIL): get(k) returns
+    the result of job k, with jobs k+1 .. k+depth already running. Jobs are taken in order, each once."""
+
+    def __init__(self, jobs, threads, depth):
+        import concurrent.futures
+        self.jobs, self.depth, self.next, self.running = jobs, depth, 0, {}
+        self.pool = concurrent.futures.ThreadPoolExecutor(threads)
+
+    def get(self, k):
+        while self.next < len(self.jobs) and self.next <= k + self.depth:
+            self.running[self.next] = self.pool.submit(self.jobs[self.next])
+            self.next += 1
+        return self.running.pop(k).result()
+
+    def close(self):
+        for future in self.running.values():   # after an error: drop what has not started
+            future.cancel()
+        self.pool.shutdown()
+
+
 def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 20, family='deepseek', report=None,
-         experts_only=False, extras=()):
+         experts_only=False, extras=(), threads=1):
     """safetensors files -> one WEX4 file. experts: None (tensors as they come), 'raw' or 'nr3' (expert records),
     'fp8' (Qwen3.8 block-FP8 experts) or 'int4' (int4-g64 sidecar experts), one plain RAW record each, found by
     name. experts_only: the other tensors are left out. extras: small UTF-8 files kept verbatim in the metadata.
@@ -240,26 +330,19 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
     MXFP4 (a float or FP8 layer of a mixed checkpoint) stays ordinary tensors; so does, under a profile whose
     weight is not '.weight', an expert with a plain '.weight' that is not U8 or I8. An expert whose tensors are all
     MXFP4 must be a whole slab: a missing tensor (a missing shard, the wrong profile) or a wrong shape is refused.
-    report: a dict that receives 'expert_records' and 'experts_as_tensors'."""
+    threads: the WNR3 records encoded (and checked) on that many threads ahead of the writer; the file is the same
+    for any value. report: a dict that receives 'expert_records' and 'experts_as_tensors'."""
     records, empty, meta_sources, indexed = [], [], [], []
     seen = set()
-    expert_groups = {}
     fp8_groups, typed = {}, {}   # fp8: (layer, expert) -> {part: (Tensor, read)}; fp8/int4: (layer, expert) -> Record
+    reader = _reader
 
-    def reader(path, start, begin, end):
-        def read():
-            with open(path, 'rb') as f:
-                f.seek(start + begin)
-                return f.read(end - begin)
-        return read
-
-    need(sources and part_bytes > 0, 'pack: no source file or bad part size')
+    need(sources and part_bytes > 0 and threads >= 1, 'pack: no source file, bad part size or thread count')
     names = [os.path.basename(p) for p in sources]   # the names unpack accepts: see unpack()
     need(len({n.casefold() for n in names}) == len(names) and not any(n.endswith(('.', ' ')) for n in names),
          'two sources have the same file name (case ignored), or a name ends in a dot or a space')
     need(family in PROFILES, f'unknown naming profile {family!r}: one of {", ".join(PROFILES)}')
     need(not experts_only or experts, '--experts-only needs --experts')
-    pattern, (_, matrices, weight_suffix) = expert_pattern(family), PROFILES[family][:3]
     for path in sources:   # every header first: the six tensors of one expert may sit in two files
         raw, start, tensors = st_index(path)
         source = {'name': os.path.basename(path), 'bytes': os.path.getsize(path)}
@@ -289,13 +372,6 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
                              for (_, q), s, _, _ in got), f'L{key[0]} E{key[1]}: not one int4-g64 record')
                     typed[key] = wex4.Record([g[1] for g in got], got[5][3] - got[0][2],
                                              reader(path, start, got[0][2], got[5][3]))
-                continue
-            match = experts in ('raw', 'nr3') and pattern.match(name)
-            if match:
-                key = (int(match[1]), int(match[2]))
-                part = (matrices.index(match[3].decode()), match[4].decode() == weight_suffix)
-                expert_groups.setdefault(key, {})[part] = (wex4.Tensor(name, dtype, shape, end - begin),
-                                                           reader(path, start, begin, end))
         need(not int4, f'{os.path.basename(path)}: incomplete int4 expert(s) {sorted(int4)[:3]}')
     for (layer, expert), parts in sorted(fp8_groups.items()):
         need(len(parts) == 6, f'L{layer} E{expert}: incomplete expert')
@@ -305,24 +381,7 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
              f'L{layer} E{expert}: not 2-D F8_E4M3 weights with 2-D float scales')
         typed[(layer, expert)] = wex4.Record(list(specs), sum(s.nbytes for s in specs),
                                              lambda reads=reads: b''.join(r() for r in reads))
-    def other_form(layer, expert, parts):
-        """True when a matrix has no weight tensor under the profile's suffix but has a plain '.weight' that is
-        not MXFP4 (an FP8 or float expert of a compressed-tensors export, with its scale as 'weight_scale')."""
-        if weight_suffix == 'weight':
-            return False
-        for m in range(3):
-            if (m, True) not in parts:
-                name = expert_name(family, layer, expert, m, True).rsplit('.', 1)[0] + '.weight'
-                if dtypes.get(name.encode(), 'U8') not in ('U8', 'I8'):
-                    return True
-        return False
-    dtypes = {name: dtype for _, _, tensors in indexed for name, dtype, *_ in tensors}
-    as_tensors = [key for key, parts in expert_groups.items() if not mxfp4_dtypes(parts) or other_form(*key, parts)]
-    for key in as_tensors:
-        del expert_groups[key]
-    for (layer, expert), parts in sorted(expert_groups.items()):
-        problem = mxfp4_slab(parts)
-        need(not problem, f'L{layer} E{expert}: {problem} under naming profile {family!r}')
+    expert_groups, as_tensors = find_experts(indexed, family) if experts in ('raw', 'nr3') else ({}, [])
     in_slab = {spec.name for parts in expert_groups.values() for spec, _ in parts.values()}
     in_slab.update(spec.name for record in typed.values() for spec in record.tensors)
     if report is not None:
@@ -357,24 +416,21 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
         for width in list(pending):
             flush(width)
 
-    blobs, layers, n_experts, required = [], 0, 0, 0
+    blobs, layers, n_experts, required, ahead = [], 0, 0, 0, None
     if expert_groups:
         if nr3:
             blobs.append((wex4.BLOB_WNM2, nr3.model_id, nr3.model))
             required = wex4.REQ_VALUE_EXACT if nr3.cz else 0
         layers, n_experts = max(k[0] for k in expert_groups) + 1, max(k[1] for k in expert_groups) + 1
         need(layers <= 65536 and n_experts <= 65536, 'expert grid too large')
-        for (layer, expert), parts in sorted(expert_groups.items()):
-            order = [parts[(m, False)] for m in range(3)] + [parts[(m, True)] for m in range(3)]
-            specs, reads = [s for s, _ in order], [r for _, r in order]
-            entry = expert_entry([s.shape for s in specs[:3]], [s.shape for s in specs[3:]])
-
-            def slab(reads=reads):
-                return b''.join(r() for r in reads)
+        jobs = []   # the WNR3 encodes, in record order: write() asks for each once, in that order
+        ahead = _Ahead(jobs, threads, 2 * threads) if nr3 and threads > 1 else None
+        for k, ((layer, expert), parts) in enumerate(sorted(expert_groups.items())):
+            specs, entry, slab = expert_slab(parts)
             codec = 'raw'
             if nr3:
-                codec = ('pre', wex4.CODEC_WNR3, lambda entry=entry, slab=slab, layer=layer, expert=expert:
-                         nr3.encode(entry, slab(), layer, expert))
+                jobs.append(lambda entry=entry, slab=slab, layer=layer, expert=expert: nr3.encode(entry, slab(), layer, expert))
+                codec = ('pre', wex4.CODEC_WNR3, (lambda k=k: ahead.get(k)) if ahead else jobs[-1])
             flags = wex4.REC_EXPERT | (wex4.REC_VALUE_EXACT if nr3 and nr3.cz else 0)
             records.append(wex4.Record(specs, sum(s.nbytes for s in specs), slab, codec, flags, layer << 16 | expert,
                                        1 if nr3 else 0))
@@ -396,8 +452,80 @@ def pack(out_path, sources, clib=None, experts=None, nr3=None, part_bytes=64 << 
         need(len({n.casefold() for n in names}) == len(names) and not any(n.endswith(('.', ' ')) for n in names),
              'two sources or extras have the same file name (case ignored), or a name ends in a dot or a space')
     meta = json.dumps(doc, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    return wex4.write(out_path, records, blobs, empty, meta, layers, n_experts, required,
-                      0 if experts_only else wex4.OPT_ST_SOURCES, encoder=clib)
+    try:
+        return wex4.write(out_path, records, blobs, empty, meta, layers, n_experts, required,
+                          0 if experts_only else wex4.OPT_ST_SOURCES, encoder=clib)
+    finally:
+        if ahead:
+            ahead.close()
+
+
+def sample_experts(keys, count, seed, spread=False):
+    """`count` of the (layer, expert) keys, drawn with a seeded generator and returned sorted; all of them when
+    there are no more than `count`. The same keys (in any order), count and seed give the same sample on any
+    machine. spread: per layer (ascending) ceil(count / layers) experts drawn from that layer's, then `count` of
+    those taken at even steps, so every layer is sampled when count >= layers (fewer than `count` when the layers
+    hold fewer experts than that)."""
+    keys = sorted(keys)
+    need(count >= 1, 'train: the sample needs at least one expert')
+    if count >= len(keys):
+        return keys
+    rng = random.Random(seed)
+    if not spread:
+        return sorted(rng.sample(keys, count))
+    layers = sorted({k[0] for k in keys})
+    per = -(-count // len(layers))
+    picks = []
+    for layer in layers:
+        mine = [k for k in keys if k[0] == layer]
+        picks += sorted(rng.sample(mine, min(per, len(mine))))
+    return sorted(picks[i * len(picks) // count] for i in range(count)) if len(picks) > count else picks
+
+
+def train(out_path, sources, nr3_dll, family='deepseek', count=80, seed=20261116, cz=False, threads=1, spread=False):
+    """A WNM2 model for `pack --experts nr3`, trained from safetensors files: the coding statistics of a seeded
+    sample of `count` MXFP4 routed experts (sample_experts over the experts pack would turn into expert records),
+    as c/tools/build_nr3.py trains from a WEX1 container. Writes the 59,408-byte model to out_path (through
+    out_path.partial) and its record to out_path.json; returns (model id, [(layer, expert)] of the sample)."""
+    import concurrent.futures
+    need(nr3_dll and threads >= 1, 'train: no --nr3-dll, or a bad thread count')
+    groups, _ = find_experts([(path, *st_index(path)[1:]) for path in sources], family)
+    need(groups, f'train: no MXFP4 routed expert under naming profile {family!r}')
+    picks = sample_experts(groups, count, seed, spread)
+    lib = ctypes.CDLL(os.path.abspath(nr3_dll))
+    P = ctypes.c_void_p
+    lib.wex_nr3_prepare.argtypes = [P, P, ctypes.c_int, P, P]
+    lib.wex_nr3_count_expert.argtypes = [P, P, P, P]
+    lib.wex_nr3_build_model.argtypes = [P, P, P, P]
+    W, S = 3 * 567 * 16, 3 * 256   # the count tables of wex_nr3_count_expert
+
+    def counts(key):
+        _, entry, slab = expert_slab(groups[key])
+        data = slab()
+        coded = ctypes.create_string_buffer(len(data))
+        wc, sc = (ctypes.c_uint64 * W)(), (ctypes.c_uint64 * S)()
+        need(lib.wex_nr3_prepare(entry, data, int(cz), coded, None) >= 0, f'L{key[0]} E{key[1]}: wex_nr3_prepare failed')
+        need(lib.wex_nr3_count_expert(entry, coded, wc, sc) == 0, f'L{key[0]} E{key[1]}: wex_nr3_count_expert failed')
+        return list(wc), list(sc)
+    total_w, total_s = [0] * W, [0] * S
+    with concurrent.futures.ThreadPoolExecutor(threads) as pool:
+        for wc, sc in pool.map(counts, picks):   # integer sums: the same model for any thread count
+            total_w = [a + b for a, b in zip(total_w, wc)]
+            total_s = [a + b for a, b in zip(total_s, sc)]
+    blob, ident = ctypes.create_string_buffer(wex4.WNM2_BYTES), ctypes.c_uint32()
+    need(lib.wex_nr3_build_model((ctypes.c_uint64 * W)(*total_w), (ctypes.c_uint64 * S)(*total_s), blob,
+                                 ctypes.byref(ident)) == 0, 'wex_nr3_build_model failed')
+    model = blob.raw
+    need(wex4.wnm2_id(model) == ident.value, 'the trained model does not pass the WNM2 check')
+    for path, data in ((os.fspath(out_path), model),
+                       (os.fspath(out_path) + '.json',
+                        json.dumps({'model_id': f'{ident.value:08x}', 'profile': family, 'sample': count, 'seed': seed,
+                                    'spread': spread, 'cz': cz, 'experts': [f'{L}:{e}' for L, e in picks],
+                                    'sources': [os.path.basename(p) for p in sources]}, indent=1).encode('utf-8'))):
+        with open(path + '.partial', 'wb') as f:
+            f.write(data)
+        os.replace(path + '.partial', path)
+    return ident.value, picks
 
 
 def check(in_path, sources, clib=None):
@@ -432,7 +560,8 @@ def check(in_path, sources, clib=None):
 
 
 def _header_tensors(path, rd):
-    """Names in data order of a file that so far holds only its header; every entry must equal the container's."""
+    """Names in data order of a file that so far holds only its header (a path, or its bytes); every entry must
+    equal the container's."""
     raw, start, tensors = st_index(path, data_check=False)
     for name, dtype, shape, begin, end in tensors:
         need(name in rd.by_name, f'tensor {name!r} missing from the container')
@@ -441,9 +570,13 @@ def _header_tensors(path, rd):
     return [t[0] for t in tensors]
 
 
-def unpack(in_path, out_dir, clib=None):
-    """Rebuild every source safetensors file; returns [(name, sha256 matches)]."""
-    os.makedirs(out_dir, exist_ok=True)
+def unpack(in_path, out_dir, clib=None, sha_only=False, digests=None):
+    """Rebuild every source safetensors file and every --extra file; returns [(name, sha256 matches)].
+    sha_only: rebuild each file into its SHA-256 only and write nothing, not even out_dir (which may be None), for a
+    check on a disk that cannot hold the rebuilt files. digests: a dict that receives {name: SHA-256 hex}."""
+    need(out_dir is not None or sha_only, 'unpack: no output folder')
+    if not sha_only:
+        os.makedirs(out_dir, exist_ok=True)
     results = []
     with open(in_path, 'rb') as f:
         rd = wex4.Reader(f, clib)
@@ -458,7 +591,7 @@ def unpack(in_path, out_dir, clib=None):
         # the same rules on every platform: on Windows 'm.st', 'M.st', 'm.st.' and 'm.st ' are one file (on macOS by default, the first two)
         names = [n.casefold() for n, _, _ in sources + extras]
         need(len(set(names)) == len(names) and all(n and n == os.path.basename(n) and not n.endswith(('.', ' ')) and
-                                                   os.path.normcase(os.path.abspath(os.path.join(out_dir, n))) != os.path.normcase(os.path.abspath(in_path)) for n, _, _ in sources + extras),
+                                                   (sha_only or os.path.normcase(os.path.abspath(os.path.join(out_dir, n))) != os.path.normcase(os.path.abspath(in_path))) for n, _, _ in sources + extras),
              'metadata: source file name (unsafe, repeated or the container itself)')
         cache = {}
 
@@ -472,28 +605,35 @@ def unpack(in_path, out_dir, clib=None):
                 raw = text.encode('utf-8')
             except UnicodeEncodeError:
                 raise wex4.FormatError('metadata: header text') from None
-            digest = hashlib.sha256()
-            tmp = os.path.join(out_dir, name + '.partial')
+            head = struct.pack('<Q', len(raw)) + raw
+            digest = hashlib.sha256(head)
+            keys = _header_tensors(head, rd)
+            tmp = None if sha_only else os.path.join(out_dir, name + '.partial')
+            out = None if sha_only else open(tmp, 'wb')
             try:
-              with open(tmp, 'wb') as out:
-                for piece in [struct.pack('<Q', len(raw)), raw]:
-                    out.write(piece)
-                    digest.update(piece)
-                out.flush()
-                for key in _header_tensors(tmp, rd):
-                    need(key in rd.by_name, f'tensor {key!r} missing from the container')
+                if out:
+                    out.write(head)
+                for key in keys:
                     _, _, _, _, r, count, offset, nbytes = rd.tensors[rd.by_name[key]]
                     for k in range(count):
                         data = record(r + k)
                         piece = data[offset:offset + nbytes] if count == 1 else data
-                        out.write(piece)
+                        if out:
+                            out.write(piece)
                         digest.update(piece)
-              ok = digest.hexdigest() == recorded
-              need(ok or rd.required & wex4.REQ_VALUE_EXACT, f'{name}: the rebuilt file does not match its SHA-256')
+                if out:
+                    out.close()
+                ok = digest.hexdigest() == recorded
+                need(ok or rd.required & wex4.REQ_VALUE_EXACT, f'{name}: the rebuilt file does not match its SHA-256')
             except BaseException:
-                os.remove(tmp)
+                if out:
+                    out.close()
+                    os.remove(tmp)
                 raise
-            os.replace(tmp, os.path.join(out_dir, name))
+            if out:
+                os.replace(tmp, os.path.join(out_dir, name))
+            if digests is not None:
+                digests[name] = digest.hexdigest()
             results.append((name, ok))
         for name, text, recorded in extras:
             try:
@@ -501,9 +641,12 @@ def unpack(in_path, out_dir, clib=None):
             except UnicodeEncodeError:
                 raise wex4.FormatError('metadata: extra file text') from None
             need(sha256(data).hex() == recorded, f'{name}: the extra file does not match its SHA-256')
-            with open(os.path.join(out_dir, name + '.partial'), 'wb') as out:
-                out.write(data)
-            os.replace(os.path.join(out_dir, name + '.partial'), os.path.join(out_dir, name))
+            if not sha_only:
+                with open(os.path.join(out_dir, name + '.partial'), 'wb') as out:
+                    out.write(data)
+                os.replace(os.path.join(out_dir, name + '.partial'), os.path.join(out_dir, name))
+            if digests is not None:
+                digests[name] = recorded
             results.append((name, True))
     return results
 
@@ -691,8 +834,10 @@ def main(argv):
         print(__doc__)
         return 2
     clib = wex4.CLib(option('--dll')) if '--dll' in argv else None
-    values = {argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith('--') and a not in ('--cz', '--experts-only')}
+    values = {argv[i + 1] for i, a in enumerate(argv[:-1])
+              if a.startswith('--') and a not in ('--cz', '--experts-only', '--sha-only', '--spread')}
     positional = [a for a in argv[2:] if not a.startswith('--') and a not in values]
+    threads = int(option('--threads', '1'))
     if argv[1] == 'pack':
         mode = option('--experts')
         need(mode in (None, 'raw', 'nr3', 'fp8', 'int4'), '--experts takes raw, nr3, fp8 or int4')
@@ -701,7 +846,7 @@ def main(argv):
         report, family = {}, option('--names', 'deepseek')
         extras = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == '--extra']
         root = pack(positional[0], positional[1:], clib, mode, nr3, int(option('--part-mib', '64')) << 20, family, report,
-                    '--experts-only' in argv, extras)
+                    '--experts-only' in argv, extras, threads)
         if mode in ('fp8', 'int4'):
             print(f'{report["expert_records"]} {mode} expert records')
         elif mode:
@@ -715,8 +860,15 @@ def main(argv):
         count, total = check(positional[0], positional[1:], clib)
         print(f'{count} tensors, {total:,} B: identical to the sources')
     elif argv[1] == 'unpack':
-        for name, ok in unpack(positional[0], positional[1], clib):
-            print(name, 'sha256 identical' if ok else 'DIFFERS (value-exact container)')
+        digests = {}
+        for name, ok in unpack(positional[0], positional[1] if len(positional) > 1 else None, clib, '--sha-only' in argv,
+                               digests):
+            print(name, digests[name], 'sha256 identical' if ok else 'DIFFERS (value-exact container)')
+    elif argv[1] == 'train':
+        ident, picks = train(positional[0], positional[1:], option('--nr3-dll'), option('--names', 'deepseek'),
+                             int(option('--sample', '80')), int(option('--seed', '20261116')), '--cz' in argv, threads,
+                             '--spread' in argv)
+        print(f'model {ident:08x} trained on {len(picks)} experts: {",".join(f"{L}:{e}" for L, e in picks)}')
     elif argv[1] == 'upgrade':
         print(upgrade(positional[0], family=option('--names', 'deepseek')))
     elif argv[1] == 'downgrade':
