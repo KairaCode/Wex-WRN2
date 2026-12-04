@@ -10,6 +10,8 @@
  *   - Root pinning, SHA-256 refusal lattice (WEX_E_HASH -> WEX_E_REFUSED), and
  *     Level-1 stream/tile refusal under WEX_VERIFY_OFF (WEX_E_DECODE)
  *   - Dynamic loader wex_loader.h check
+ *   - Codec-8 (MX, NV, I4, GG) GPU-auto and explicit-device opens with a missing helper:
+ *     CPU backend, bytes identical to the forced-CPU run, WEX_E_DEVICE from wex_fetch_device
  *
  * Usage: test_libwex_c [--cuda PATH] [--lib PATH] */
 
@@ -806,6 +808,64 @@ static void test_wnr3_l2_prefetch_mt(const char *cuda_path) {
     remove(path);
 }
 
+/* ---- Codec-8 GPU-auto and CPU-fallback paths ----------------------------
+ * wex_open step 6 (src/wex_store.c, "Auto-discover optional GPU backend"): an explicit
+ * gpu_helper_path that cannot be loaded gives no backend and no auto-discovery, so the
+ * store opens on the CPU with no error, for gpu_device -1 (auto) and for an explicit
+ * ordinal alike. The fetched bytes must equal the forced-CPU run (gpu_device -2) and the
+ * encoder input; wex_fetch_device then reports WEX_E_DEVICE per item (wex_store.h). */
+static void check_codec8_cpu_fallback(const char *path, uint32_t want_ck, uint8_t *const *raw, size_t raw_bytes) {
+    static const int devs[3] = { -2, -1, 0 };
+    const char *missing = "wex_test_no_such_dir/libwex_cuda_missing";
+    uint8_t *ref[4], *out[4];
+    int d;
+    uint32_t i;
+    for (i = 0; i < 4u; i++) {
+        ref[i] = (uint8_t *)calloc(1, raw_bytes);
+        out[i] = (uint8_t *)calloc(1, raw_bytes);
+        CHECK(ref[i] && out[i]);
+    }
+    for (d = 0; d < 3; d++) {
+        wex_open_opts_t opts;
+        wex_info_t info;
+        wex_stats_t stats;
+        wex_store_t *s;
+        char err[256];
+        void *dsts[4];
+        size_t caps[4];
+        int eids[4] = { 0, 1, 2, 3 };
+        int st[4];
+        wex_open_opts_init(&opts);
+        opts.gpu_device = devs[d];
+        if (devs[d] != -2) opts.gpu_helper_path = missing;
+        opts.verify = WEX_VERIFY_ON;
+        s = wex_open(path, &opts, err, sizeof(err));
+        CHECK(s != NULL);
+        CHECK(wex_info(s, &info) == WEX_OK);
+        CHECK(info.codec_kind == want_ck);
+        CHECK(strncmp(info.backend_name, "cpu-", 4) == 0);
+        for (i = 0; i < 4u; i++) {
+            dsts[i] = d ? out[i] : ref[i];
+            caps[i] = raw_bytes;
+        }
+        CHECK(wex_fetch_host(s, 0, eids, 4, dsts, caps, 0, st) == 0);
+        wex_stats(s, &stats);
+        CHECK(stats.gpu_decodes == 0u && stats.cpu_decodes == 4u);
+        for (i = 0; i < 4u; i++) {
+            CHECK(st[i] == WEX_OK);
+            CHECK(memcmp(dsts[i], raw[i], raw_bytes) == 0);
+            if (d) CHECK(memcmp(out[i], ref[i], raw_bytes) == 0);
+        }
+        if (d) {
+            int dst_st[4] = { 0, 0, 0, 0 };
+            CHECK(wex_fetch_device(s, 0, eids, 4, NULL, NULL, dsts, NULL, 0, dst_st) == 4);
+            for (i = 0; i < 4u; i++) CHECK(dst_st[i] == WEX_E_DEVICE);
+        }
+        wex_close(s);
+    }
+    for (i = 0; i < 4u; i++) { free(ref[i]); free(out[i]); }
+}
+
 /* ---- Test 4: WNR4-MX (codec 8, kind 0) ----------------------------------- */
 
 static void test_wnr4_mx(const char *cuda_path) {
@@ -889,6 +949,10 @@ static void test_wnr4_mx(const char *cuda_path) {
         }
     }
     wex_close(s);
+    {
+        uint8_t *rp[4] = { raw[0], raw[1], raw[2], raw[3] };
+        check_codec8_cpu_fallback(path, WEX_CODEC_WNR4_MX, rp, EXP_DEC_BYTES);
+    }
     remove(path);
     wnr4_model_free(&model);
     free(counts);
@@ -1024,6 +1088,7 @@ static void test_wnr4_i4(const char *cuda_path) {
         }
     }
     wex_close(s);
+    check_codec8_cpu_fallback(path, WEX_CODEC_WNR4_I4, raw, raw_bytes);
     remove(path);
     wnr4_i4_model_free(&model);
     free(counts);
@@ -1146,6 +1211,7 @@ static void test_wnr4_gg(const char *cuda_path) {
         }
     }
     wex_close(s);
+    check_codec8_cpu_fallback(path, WEX_CODEC_WNR4_GG, raw, raw_bytes);
     remove(path);
     wnr4_gg_model_free(&model);
     free(counts);
@@ -1442,6 +1508,7 @@ static void test_wnr4_nv(const char *cuda_path) {
         }
     }
     wex_close(s);
+    check_codec8_cpu_fallback(path, WEX_CODEC_WNR4_NV, raw, nv_dec);
     remove(path);
     wnr4_model_free(&model);
     free(counts);
