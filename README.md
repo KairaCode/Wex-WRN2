@@ -298,7 +298,7 @@ c/             engine-side WEX code in the colibri c/ layout; pull requests may 
   *.h *.c *.cuh   format, codecs, CPU and CUDA decoders, the standalone store, wex4.h, qwen38_wex.h
   tools/          container writers, the WNR3 builder and its encoder DLL, the CUDA helper, benches
   tests/          format, store, repack, WNR3 and Qwen3.8 tests; several build only inside a full engine tree
-wex4/          WEX4, repo-only: Python reference (`wex4.py`), converter (`wex4_convert.py`: `pack --experts raw|nr3|fp8|int4`, `--extra`, `unpack`, `check`, `upgrade`, `downgrade`), community layout packer (`wex4_cluster_layout.py`), pre-bit restamper (`wex4_restamp.py`), GGUF/WNR4 packers (`gguf2wex4.py`, `wnr4mx.py`, `wnr4gg.py`, `wnr4i4.py`), C tools, tests, reviews, research
+wex4/          WEX4, repo-only: Python reference (`wex4.py`), converter (`wex4_convert.py`: `pack --experts raw|nr3|fp8|int4`, `--extra`, `--threads N`, `train`, `unpack [--sha-only]`, `check`, `upgrade`, `downgrade`), community layout packer (`wex4_cluster_layout.py`), pre-bit restamper (`wex4_restamp.py`), GGUF/WNR4 packers (`gguf2wex4.py`, `wnr4mx.py`, `wnr4gg.py`, `wnr4i4.py`), C tools, tests, reviews, research
   vectors/        conformance vectors: valid and invalid files with the verdict a reader must give
 wnr4/          the WNR4 codec (codec 8): wnr4.h (MX/NV), wnr4_gg.h (GG) and wnr4_i4.h (I4) on CPU; wnr4_cuda.cuh, wnr4_gg_cuda.cuh and wnr4_i4_cuda.cuh on CUDA
   tools/          tool APIs for Python (wnr4_tools.c, wnr4_gg_tools.c, wnr4_i4_tools.c) and the CUDA helper (wnr4_cuda_bridge.cu, ABI 6)
