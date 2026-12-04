@@ -652,6 +652,19 @@ measured; it is not known to fail.
       pre-study estimates about 1.1 GB more saved on Qwen3.8-Flash-Next UD-IQ1_M (report, section 8.2);
     - a G = 16 point, latency of one record and ratio: the sweep of the report's section 5 starts at
       G = 32.
+- **Open items of the external "WEX 4.1" proposal of 2026-11-30** (help wanted; it is not a format
+  version, and nothing in the format changed because of it): [WEX41-STATUS.md](WEX41-STATUS.md) gives a
+  verdict and the evidence for each of its points, and a registry of the ids already taken. Each item
+  below waits for the measurement named on that page; most of them need the maintainer's engine.
+  - [O1](WEX41-STATUS.md#o1): a fused w13 + w2 EXPERT geometry behind a new required feature bit (3 or
+    higher);
+  - [O2](WEX41-STATUS.md#o2): a decoder last step that writes the scales in the DeepGEMM layout (not
+    measured);
+  - [O3](WEX41-STATUS.md#o3): Merkle or parallel hashing of a record (WEX4-SPEC section 16, question 3);
+  - [O4](WEX41-STATUS.md#o4): an engine loader for the non-expert tensors (WEX4-SPEC section 16,
+    question 1);
+  - [O5](WEX41-STATUS.md#o5): sub-records per phase or per tensor-parallel rank, only with an engine
+    trace that shows a gain from overlapping the w13 compute with the read of w2.
 - **Ideas for a next codec:** see [WEX4-SPEC section 12](WEX4-SPEC.md#12-compression-what-was-measured-what-is-adopted)
   and [section 16](WEX4-SPEC.md#16-open-questions) and the research reports in
   [docs/reports](reports/). Any proposal has to stay lossless (bit-identical weights).
