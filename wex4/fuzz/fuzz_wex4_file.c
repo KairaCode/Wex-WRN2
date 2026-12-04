@@ -9,7 +9,7 @@
  *  2. cut to a multiple of 4096 bytes, with file_bytes set to that size and the header and index hashes
  *     recomputed, records decoded without their SHA-256. This is the path of a hostile writer, who computes
  *     the hashes last: the mutation reaches the header and index validators and the record decoders
- *     (RAW padding, WBP1, WNR3).
+ *     (RAW padding, WBP1, WNR3, and the four WNR4 kinds of codec 8).
  *
  * Besides what the sanitizers catch, three properties must hold: a file accepted with its hashes decodes to
  * the same content digest without them; an accepted file gives the same digest when it is decoded again;
@@ -22,8 +22,10 @@
  * The custom mutator: one call in four, when the input (with its header and index hashes recomputed, as in the
  * second check) is a WEX4 file with WNR3 records, one of them is mutated with wnr3_mutator.h: decoded, edited
  * and encoded again, so that its stream hashes are right and the second check decodes a record that changed.
- * Every other call is libFuzzer's own mutation. At exit the harness prints how many inputs each check accepted
- * and how many different content digests the second check gave. */
+ * Every other call is libFuzzer's own mutation. There is no structure-aware WNR4 mutator: the WNR4 kinds (MX, NV,
+ * GG, I4) are reached only through the valid codec-8 vectors among the seeds and libFuzzer's own mutations of them.
+ * At exit the harness prints how many inputs each check accepted and how many different content digests the second
+ * check gave. */
 #include "../wex4_tools.c"
 #define FUZZ_MUTATOR_MAX_LEN 1048576u
 #define FUZZ_MUTATOR_ROUNDS 40
