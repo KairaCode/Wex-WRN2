@@ -221,6 +221,7 @@ typedef struct {
     int64_t mx_raw, mx_scale_off[3], mx_weight_off[3];   /* int64_t: passed as int64_t * to q38_mx4_layout */
     int wex4;                                 /* int: passed as int * to q38_wex_manifest */
     int nr3, wex_n, wex_stripe;               /* any integer type would do */
+    int nr4, nr4_i4;                          /* the WNR4 and WNR4-I4 header flags, as nr3; any integer type would do */
     int wex_fd[4];                            /* descriptors; 4: the primary and up to three mirrors */
     int wex_cut[4];                           /* int: passed as const int * to q38_wex_stripe_cut */
     uint32_t wex_flags;                       /* the header flags; any type that holds 32 bits would do */

@@ -161,8 +161,10 @@ static int fuzz_attaches(const unsigned char *file, size_t size, Cfg *c, WexNr2M
             c->inter = entries[i].weight_shapes[0][0];
             c->hidden = entries[i].weight_shapes[0][1] * 2;
             record = q38_mx4_layout(c, scale_off, weight_off, &raw);
-            ok = record <= FUZZ_MAX_RECORD;
-            for (i = 0; ok && i < n; i++) ok = q38_wex_entry_ok(&entries[i], c, scale_off, weight_off, raw, record, nr3);
+            /* shortcut: a container with a WNR4 or WNR4-I4 header flag is not attached (the harness has no WNM4 model
+             * check, and those records decode through other paths); fuzz them here when they get one */
+            ok = record <= FUZZ_MAX_RECORD && !(h->flags & (WEX_HEADER_WNR4 | WEX_HEADER_WNR4_I4));
+            for (i = 0; ok && i < n; i++) ok = q38_wex_entry_ok(&entries[i], c, scale_off, weight_off, raw, record, nr3, 0);
             if (ok && nr3) {
                 uint64_t at = 0, aligned = 0;
                 uint32_t bytes = 0, id = 0;
