@@ -87,6 +87,7 @@ STATIC_TARGET := $(OUT)/libwex.a
 CUDA_TARGET  := $(OUT)/libwex_cuda$(CUDA_EXT)
 TEST_IO_BIN  := $(OUT)/test_libwex_io$(EXE_EXT)
 TEST_C_BIN   := $(OUT)/test_libwex_c$(EXE_EXT)
+FAKE_DEV_LIB := $(OUT)/fake_wex_dev$(LIB_EXT)
 
 SHARED_OBJS  := $(patsubst src/%.c,$(OUT)/obj_shared/%.o,$(CORE_SRCS))
 STATIC_OBJS  := $(patsubst src/%.c,$(OUT)/obj_static/%.o,$(CORE_SRCS))
@@ -106,7 +107,7 @@ static: $(STATIC_TARGET)
 
 cuda: $(CUDA_TARGET)
 
-tests: $(LIB_TARGET) $(TEST_IO_BIN) $(TEST_C_BIN)
+tests: $(LIB_TARGET) $(TEST_IO_BIN) $(TEST_C_BIN) $(FAKE_DEV_LIB)
 
 $(OUT) $(OUT)/obj_shared $(OUT)/obj_static:
 	mkdir -p "$@"
@@ -132,9 +133,13 @@ $(TEST_IO_BIN): $(IO_TEST_SRCS) $(HEADERS) | $(OUT)
 $(TEST_C_BIN): $(C_TEST_SRCS) $(HEADERS) | $(OUT)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(C_TEST_SRCS) $(BASE_LDFLAGS) $(SYS_LDFLAGS) $(LDFLAGS) -o "$@"
 
+# stand-in GPU helper (one device, no decoder) for the helper-discovery cases of test_libwex_c
+$(FAKE_DEV_LIB): tests/fake_wex_dev.c src/wex_dev_ops.h | $(OUT)
+	$(CC) $(BASE_CFLAGS) $(DLL_CFLAGS) $(CFLAGS) $(SHARED_FLAGS) tests/fake_wex_dev.c $(LDFLAGS) -o "$@"
+
 test: tests
 	"$(TEST_IO_BIN)"
-	cd "$(OUT)" && "./test_libwex_c$(EXE_EXT)" --lib "./libwex$(LIB_EXT)"
+	cd "$(OUT)" && "./test_libwex_c$(EXE_EXT)" --lib "./libwex$(LIB_EXT)" --fake-dev "./fake_wex_dev$(LIB_EXT)"
 
 clean:
 	rm -rf "$(OUT)"
