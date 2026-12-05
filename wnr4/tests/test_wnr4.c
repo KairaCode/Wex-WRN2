@@ -267,8 +267,10 @@ static void test_prepare(void) {
     printf("prepare tests done\n");
 }
 
-/* The 32-lane MX path of wnr4_decode_tile (taken for every kind-MX tile; its unchecked inner loops run
- * when CZ is off and the tile has words left for a full round, the checked ones otherwise).
+/* The 32-lane MX path of wnr4_decode_tile (taken for every kind-MX tile). A nibble position with at least one
+ * stream word per active lane left skips the word-bound check; positions 1..27 with CZ off then run the loop
+ * without the CZ test, positions 28..31 only in a round without tail cells; position 0 always tests CZ.
+ * Equality with the per-cell loop it replaced is checked by diff_mx_percell.sh, not here.
  * Covers pb 1/5, G 1/7/8/32/64, CZ off/on and three ceil forms (mask 0, all matrices 7, mixed 5),
  * on cell counts with full rounds (64), partial rounds and tail lanes (1, 3, 33, 65, 357, 1000).
  * The decode is lossless, so it must return the encoder's input; a corrupted tile must be refused. */

@@ -73,6 +73,7 @@ Summary of 2026-12-02; the page of record for what runs is [STATUS.md](../STATUS
 
 | File | Lang. | Kind | State | Question it answers |
 |---|---|---|---|---|
+| [wnr4-mx-fastpath-diff-20261205.md](reports/wnr4-mx-fastpath-diff-20261205.md) | EN | dated report | current for the kind-MX CPU decode of `wnr4/wnr4.h` as of 2026-12-05 | Does the 32-lane kind-MX CPU decode path give the same verdicts and bytes as the per-cell loop it replaced, on valid and corrupted records? |
 | [wnr4-research-20261121.md](reports/wnr4-research-20261121.md) | EN | dated report | historical | Can a successor of WNR3 store MXFP4/NVFP4 experts in fewer bytes and decode them on the GPU at 40 GB/s or more, and how does it compare with nvCOMP and NVDEC on the same records? |
 | [colibri-integration-20261109.md](reports/colibri-integration-20261109.md) | EN, Italian summary at the top | dated report (the integration guide until 2026-11-13) | historical: WEX1, WEX2 and WNR2 level by level, engine quotes of 2026-11-09, sections 12 to 14 a deployment log of 2026-11-09/10 | How were the WEX1-WNR2 hooks ported into colibri, built, generated, verified and deployed? |
 | [wnr2-history-20261110.md](reports/wnr2-history-20261110.md) | EN | dated report (taken out of WNR2-REFERENCE.md on 2026-11-13) | historical: the WNR2 period, 2026-10-20 to 2026-11-10 | What did the owner decide, where did every container and model sit, what was measured with WNR2 and when, and which sources disagreed? |
