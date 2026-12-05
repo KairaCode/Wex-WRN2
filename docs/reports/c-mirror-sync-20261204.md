@@ -9,6 +9,7 @@
 - 13 new files: the WEX4 stores `c/glm53_wex.h`, `c/inkling2/inkling_wex.h`, `c/qwen36_gguf_wex4.h`, `c/wex4_tensors.h`; the GPU-free WNR4 test `c/tests/test_wex_wnr4.c` with `c/tests/wnr4_fixture.h`; `c/tests/test_v4_wex_crc_policy.c`; and the six WNR4 headers the files of `c/` include, under `c/third_party/wnr4/` (copies of the canonical `wnr4/` files, checked by `check_repo.py`).
 - 54 rows (41 before): 46 files identical to the source tree once the licence header is removed, 8 kept on purpose with their reason in the third column of `sync-map.tsv`, 18 source files left out with their reason.
 - Three things stop this branch from going in as it is: `c/third_party/wnr4/wnr4.h` needs the new `wnr4/wnr4.h` of the WNR4 code unit (rebase on it); the fuzz replay (`wex4/fuzz/run.sh --replay`) no longer builds against the new `c/qwen38_wex.h` and `c/tools/wex_cuda_bridge.cu`; and one repo-only behaviour of `c/tests/fake_wex_cuda.c` is lost (see "Dropped repo-only hunks"). Details below.
+- *Note of 2026-12-05.* On the branch `refresh/spec-docs` the first two are resolved: the WNR4 code branch is merged (its `wnr4/wnr4.h` is the copy's), and the fuzz harnesses build against the new files again (`wex4/fuzz/engine/q38_engine.h`, `fuzz_q38_wex.c`, `cuda_host.py`, `cuda_host.h`, `fuzz_wnr3_cuda.cpp`). The third, `c/tests/fake_wex_cuda.c`, is unchanged.
 
 ## 1. Before
 

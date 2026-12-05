@@ -150,19 +150,22 @@ static int fuzz_attaches(const unsigned char *file, size_t size, Cfg *c, WexNr2M
     unsigned char *page = NULL, *table = NULL;
     size_t table_bytes = 0;
     int64_t file_bytes = 0, scale_off[3], weight_off[3], raw = 0, record;
-    int fd = q38_wex_open(temp_path), wex4 = 0, ok = 0, nr3, i, n = c->layers * c->experts;
+    int fd = q38_wex_open(temp_path), wex4 = 0, ok = 0, nr3, nr4, i, n = c->layers * c->experts;
     if (fd < 0) { fprintf(stderr, "%s: cannot be opened\n", temp_path); exit(2); }
     if (!q38_wex_manifest(fd, c, &page, &table, &table_bytes, &file_bytes, &wex4, NULL)) {
         const WexHeader *h = (const WexHeader *)page;
         const WexEntry *entries = (const WexEntry *)table;
         nr3 = !!(h->flags & WEX_HEADER_NEURAL_RANS3);
+        /* shortcut: a WNR4 container (MX or I4) is not attached, since the load oracle below is WNR3's; it was not
+         * attached before the c/ sync of 2026-12-04 either. Upgrade when the harness gets a WNR4 oracle */
+        nr4 = !!(h->flags & (WEX_HEADER_WNR4 | WEX_HEADER_WNR4_I4));
         for (i = 0; i < n && !entries[i].total_bytes; i++) {}
         if (i < n && entries[i].weight_shapes[0][0] && entries[i].weight_shapes[0][1]) {
             c->inter = entries[i].weight_shapes[0][0];
             c->hidden = entries[i].weight_shapes[0][1] * 2;
             record = q38_mx4_layout(c, scale_off, weight_off, &raw);
-            ok = record <= FUZZ_MAX_RECORD;
-            for (i = 0; ok && i < n; i++) ok = q38_wex_entry_ok(&entries[i], c, scale_off, weight_off, raw, record, nr3);
+            ok = !nr4 && record <= FUZZ_MAX_RECORD;
+            for (i = 0; ok && i < n; i++) ok = q38_wex_entry_ok(&entries[i], c, scale_off, weight_off, raw, record, nr3, 0);
             if (ok && nr3) {
                 uint64_t at = 0, aligned = 0;
                 uint32_t bytes = 0, id = 0;

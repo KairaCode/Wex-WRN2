@@ -97,7 +97,8 @@ static inline uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, u
 
 enum cudaError {
     cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorMemoryAllocation = 2, cudaErrorInvalidConfiguration = 9,
-    cudaErrorInvalidDevice = 101, cudaErrorInvalidResourceHandle = 400
+    cudaErrorDevicesUnavailable = 46, cudaErrorInvalidDevice = 101, cudaErrorInvalidResourceHandle = 400,
+    cudaErrorUnknown = 999
 };
 typedef enum cudaError cudaError_t;
 enum cudaMemcpyKind {
@@ -105,7 +106,9 @@ enum cudaMemcpyKind {
     cudaMemcpyDefault = 4
 };
 enum cudaFuncAttribute { cudaFuncAttributeMaxDynamicSharedMemorySize = 8 };
-enum cudaDeviceAttr { cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+enum cudaDeviceAttr {   /* the WNR4 launchers also ask for the multiprocessor count: refused (no WNR3 use) */
+    cudaDevAttrMultiProcessorCount = 16, cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76
+};
 #define cudaStreamNonBlocking 0x01u
 #define cudaEventDisableTiming 0x02u
 #define cudaHostRegisterPortable 0x01u
@@ -229,6 +232,9 @@ static inline cudaError_t cudaMalloc(void **p, size_t n) { return wex_shim_alloc
 static inline cudaError_t cudaFree(void *p) { return wex_shim_release(p, 1); }
 static inline cudaError_t cudaMallocHost(void **p, size_t n) { return wex_shim_alloc(p, n, 0); }
 static inline cudaError_t cudaFreeHost(void *p) { return wex_shim_release(p, 0); }
+/* the typed overloads of the CUDA runtime's C++ API */
+template<class T> static inline cudaError_t cudaMalloc(T **p, size_t n) { return cudaMalloc((void **)p, n); }
+template<class T> static inline cudaError_t cudaMallocHost(T **p, size_t n) { return cudaMallocHost((void **)p, n); }
 static inline cudaError_t cudaHostRegister(void *p, size_t n, unsigned int flags) {
     (void)flags;
     return p && n ? cudaSuccess : wex_shim_error(cudaErrorInvalidValue);
@@ -783,5 +789,65 @@ template<class... P> static inline WexShimLaunch<P...> wex_shim_launch(void (*ke
     l.kernel = kernel; l.grid = grid; l.block = block; l.dynamic_bytes = dynamic_bytes; l.stream = stream;
     return l;
 }
+
+/* ---- compile only: the WNR4 decoders and the WNR4 paths of the bridge ---------------------------------
+ * Since the c/ sync of 2026-12-04 the bridge includes the CUDA decoders of c/third_party/wnr4/, and its WNR4
+ * paths call what follows. The harness decodes WNR3 records only, so none of it runs: each of these stops the
+ * program, and so does each inline PTX statement of those headers (cuda_host.py rewrites it into a call of
+ * wex_shim_unemulated). Warp-level operations in particular are not emulated (see the top of this file). */
+__attribute__((noreturn)) static void wex_shim_unemulated(const char *what) {
+    fprintf(stderr, "ORACLE FAILED: CUDA emulation: %s is not emulated; a WNR4 path of the bridge ran\n", what);
+    abort();
+}
+template<class T> static inline T __shfl_sync(unsigned, T, int, int = 32) { wex_shim_unemulated("__shfl_sync"); }
+template<class T> static inline T __shfl_xor_sync(unsigned, T, int, int = 32) { wex_shim_unemulated("__shfl_xor_sync"); }
+static inline unsigned __ballot_sync(unsigned, int) { wex_shim_unemulated("__ballot_sync"); }
+static inline int __all_sync(unsigned, int) { wex_shim_unemulated("__all_sync"); }
+static inline int __any_sync(unsigned, int) { wex_shim_unemulated("__any_sync"); }
+static inline void __syncwarp(unsigned = 0xffffffffu) { wex_shim_unemulated("__syncwarp"); }
+static inline float __fmul_rn(float, float) { wex_shim_unemulated("__fmul_rn"); }
+static inline float __fdiv_rn(float, float) { wex_shim_unemulated("__fdiv_rn"); }
+
+enum cudaMemoryType { cudaMemoryTypeUnregistered = 0, cudaMemoryTypeHost = 1, cudaMemoryTypeDevice = 2 };
+struct cudaPointerAttributes { cudaMemoryType type; int device; void *devicePointer, *hostPointer; };
+static inline cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *, const void *) {
+    wex_shim_unemulated("cudaPointerGetAttributes");
+}
+static inline cudaError_t cudaMemcpy(void *, const void *, size_t, cudaMemcpyKind) { wex_shim_unemulated("cudaMemcpy"); }
+static inline cudaError_t cudaStreamQuery(cudaStream_t) { wex_shim_unemulated("cudaStreamQuery"); }
+
+typedef struct WexShimGraph *cudaGraph_t;
+typedef struct WexShimGraphExec *cudaGraphExec_t;
+typedef struct WexShimGraphNode *cudaGraphNode_t;
+enum cudaGraphNodeType { cudaGraphNodeTypeKernel = 0, cudaGraphNodeTypeEmpty = 7 };
+enum cudaStreamCaptureMode { cudaStreamCaptureModeGlobal = 0, cudaStreamCaptureModeThreadLocal = 1 };
+struct cudaKernelNodeParams {
+    void *func; dim3 gridDim, blockDim; unsigned int sharedMemBytes; void **kernelParams, **extra;
+};
+static inline cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) {
+    wex_shim_unemulated("cudaStreamBeginCapture");
+}
+static inline cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t *) { wex_shim_unemulated("cudaStreamEndCapture"); }
+static inline cudaError_t cudaGraphGetNodes(cudaGraph_t, cudaGraphNode_t *, size_t *) {
+    wex_shim_unemulated("cudaGraphGetNodes");
+}
+static inline cudaError_t cudaGraphNodeGetType(cudaGraphNode_t, cudaGraphNodeType *) {
+    wex_shim_unemulated("cudaGraphNodeGetType");
+}
+static inline cudaError_t cudaGraphKernelNodeGetParams(cudaGraphNode_t, cudaKernelNodeParams *) {
+    wex_shim_unemulated("cudaGraphKernelNodeGetParams");
+}
+static inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t *, cudaGraph_t, cudaGraphNode_t *, char *, size_t) {
+    wex_shim_unemulated("cudaGraphInstantiate");
+}
+static inline cudaError_t cudaGraphInstantiateWithFlags(cudaGraphExec_t *, cudaGraph_t, unsigned long long) {
+    wex_shim_unemulated("cudaGraphInstantiateWithFlags");
+}
+static inline cudaError_t cudaGraphExecKernelNodeSetParams(cudaGraphExec_t, cudaGraphNode_t, const cudaKernelNodeParams *) {
+    wex_shim_unemulated("cudaGraphExecKernelNodeSetParams");
+}
+static inline cudaError_t cudaGraphLaunch(cudaGraphExec_t, cudaStream_t) { wex_shim_unemulated("cudaGraphLaunch"); }
+static inline cudaError_t cudaGraphExecDestroy(cudaGraphExec_t) { wex_shim_unemulated("cudaGraphExecDestroy"); }
+static inline cudaError_t cudaGraphDestroy(cudaGraph_t) { wex_shim_unemulated("cudaGraphDestroy"); }
 
 #endif /* WEX_FUZZ_CUDA_HOST_H */

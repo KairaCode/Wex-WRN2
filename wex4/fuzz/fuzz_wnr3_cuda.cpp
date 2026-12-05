@@ -67,8 +67,16 @@ extern "C" size_t LLVMFuzzerMutate(uint8_t *data, size_t size, size_t max_size);
 #include "fuzz_common.h"
 #include "wnr3_mutator.h"
 #include "cuda_host.h"
+/* the C headers of the WNR4 decoders the bridge includes, once, outside the two builds (their guards keep them
+ * out of the namespaces); the harness decodes no WNR4 record (cuda_host.h, "compile only") */
+#include "wex_cuda_host/third_party/wnr4/wnr4_i4.h"
+#include "wex_cuda_host/third_party/wnr4/wnr4_gg.h"
 
 /* ---- the two builds of the CUDA source ------------------------------------------------------- */
+/* the variables that only an inline PTX statement of the WNR4 headers used are unused in the host copy */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 namespace sm86 {
 #define __CUDA_ARCH__ 860
 #define WEX_CUDA_NR2_LOOKUP 1
@@ -82,6 +90,12 @@ namespace sm86 {
 #define wex_cuda_decode_batch_to_host_scratch sm86_decode_batch_to_host_scratch
 #define wex_cuda_host_register sm86_host_register
 #define wex_cuda_host_unregister sm86_host_unregister
+#define wex_cuda_register_wnr4_model sm86_register_wnr4_model
+#define wex_cuda_register_wnr4_i4_model sm86_register_wnr4_i4_model
+#define wex_cuda_register_wnr4_gg_model sm86_register_wnr4_gg_model
+#define wex_cuda_decode_wnr4_i4_batch_to_host sm86_decode_wnr4_i4_batch_to_host
+#define wex_cuda_decode_wnr4_i4_batch_to_device sm86_decode_wnr4_i4_batch_to_device
+#define wex_cuda_decode_wnr4_gg_batch_to_host sm86_decode_wnr4_gg_batch_to_host
 #include "wex_cuda_host/tools/wex_cuda_bridge.cu"
 }
 #undef __CUDA_ARCH__
@@ -99,6 +113,15 @@ namespace sm86 {
 #undef wex_cuda_decode_batch_to_host_scratch
 #undef wex_cuda_host_register
 #undef wex_cuda_host_unregister
+#undef wex_cuda_register_wnr4_model
+#undef wex_cuda_register_wnr4_i4_model
+#undef wex_cuda_register_wnr4_gg_model
+#undef wex_cuda_decode_wnr4_i4_batch_to_host
+#undef wex_cuda_decode_wnr4_i4_batch_to_device
+#undef wex_cuda_decode_wnr4_gg_batch_to_host
+#undef WNR4_CUDA_CUH
+#undef WNR4_I4_CUDA_CUH
+#undef WNR4_GG_CUDA_CUH
 namespace sm75 {
 #define __CUDA_ARCH__ 750
 #define WEX_CUDA_NR2_LOOKUP 0
@@ -112,8 +135,15 @@ namespace sm75 {
 #define wex_cuda_decode_batch_to_host_scratch sm75_decode_batch_to_host_scratch
 #define wex_cuda_host_register sm75_host_register
 #define wex_cuda_host_unregister sm75_host_unregister
+#define wex_cuda_register_wnr4_model sm75_register_wnr4_model
+#define wex_cuda_register_wnr4_i4_model sm75_register_wnr4_i4_model
+#define wex_cuda_register_wnr4_gg_model sm75_register_wnr4_gg_model
+#define wex_cuda_decode_wnr4_i4_batch_to_host sm75_decode_wnr4_i4_batch_to_host
+#define wex_cuda_decode_wnr4_i4_batch_to_device sm75_decode_wnr4_i4_batch_to_device
+#define wex_cuda_decode_wnr4_gg_batch_to_host sm75_decode_wnr4_gg_batch_to_host
 #include "wex_cuda_host/tools/wex_cuda_bridge.cu"
 }
+#pragma GCC diagnostic pop
 #undef __CUDA_ARCH__
 
 /* ---- the kernels without the bridge: the error word ------------------------------------------ */
@@ -381,7 +411,8 @@ static int compare(const WexEntry *entry, const unsigned char *stored) {
         int status[2], bad, k, base_at = input_first ? 1 : 0, input_at = input_first ? 0 : 1;
         uint32_t error[2] = {0, 0};
         wex_shim_set_device(g.major, g.minor, g.shared);
-        FUZZ_REQUIRE(g.features() == (63u | 256u), "the bridge's feature bits are not 319");
+        /* 64, 128, 512 and 1024 are the WNR4 paths, built here but not run (cuda_host.h, "compile only") */
+        FUZZ_REQUIRE(g.features() == 2047u, "the bridge's feature bits are not 2047");
         /* to host: the record at the end of the slab, the slab untouched on failure */
         cpu_decode(entry, record, NULL, slab, (size_t)aligned);
         i = g.to_host(entry, slab, (size_t)aligned);

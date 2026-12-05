@@ -20,7 +20,13 @@ pattern whose number of matches is checked:
 
 The bridge is copied unchanged. Every other byte of both files is the same as in C_DIR; the script stops with
 exit status 1 when a pattern does not match the expected number of times, or when a launch, a __shared__
-declaration or an asm statement is left. Standard library only."""
+declaration or an asm statement is left.
+
+Since the c/ sync of 2026-12-04 the bridge also includes the WNR4 decoders of C_DIR/third_party/wnr4/. They are
+written to OUT_DIR/third_party/wnr4/ so that the bridge builds: the three C headers unchanged, the three CUDA
+headers with the same rules (a __shared__ array may also be alignas(N)), except that each inline PTX statement
+becomes a call that stops the program (wex_shim_unemulated in cuda_host.h). They only have to compile: the harness
+decodes WNR3 records, never a WNR4 one, and their warp-level operations are not emulated. Standard library only."""
 import os
 import re
 import sys
@@ -42,6 +48,13 @@ RULES = [
     ('inline PTX cp.async', 'text', CP_ASYNC, 'wex_shim_cp_async_ca4(destination, word, (int)predicate);', 1),
     ('inline PTX commit and wait', 'text', WAIT, 'wex_shim_cp_async_commit_wait(n)', 1),
 ]
+# the WNR4 CUDA headers: (file, expected includes, launches, dynamic and static __shared__ arrays, asm statements)
+WNR4_C = ('wnr4.h', 'wnr4_i4.h', 'wnr4_gg.h')
+WNR4_CUDA = (('wnr4_cuda.cuh', 1, 15, 0, 12, 11), ('wnr4_i4_cuda.cuh', 0, 15, 3, 12, 9), ('wnr4_gg_cuda.cuh', 0, 4, 0, 1, 0))
+WNR4_SHARED = (r'__shared__ (?:alignas\((\d+)\) )?([A-Za-z_][\w ]*?) ([A-Za-z_]\w*)\[([^;\]]+)\];',
+               r'\2 (&\3)[\4] = *reinterpret_cast<\2 (*)[\4]>(wex_shim_shared(sizeof(\2[\4]), __LINE__));')
+WNR4_DYNAMIC = (r'extern __shared__ ([A-Za-z_][\w ]*?) ([A-Za-z_]\w*)\[\];', r'\1 *const \2 = (\1 *)wex_shim_dynamic_shared();')
+ASM = re.compile(r'\basm\s*(?:volatile\s*)?\(')
 LEFT = [('launch', '<<<'), ('__shared__', '__shared__'), ('asm statement', re.compile(r'\basm\s*(volatile\s*)?\('))]
 
 
@@ -57,6 +70,68 @@ def left_over(text):
         if n:
             found.append(f'{n} {what}')
     return found
+
+
+def unemulate_asm(text):
+    """Each asm statement (`asm [volatile] ( ... );`, strings skipped) becomes wex_shim_unemulated("inline PTX")."""
+    out, at, n = [], 0, 0
+    while True:
+        m = ASM.search(text, at)
+        if not m:
+            return ''.join(out) + text[at:], n
+        i, depth, quote = m.end(), 1, None
+        while depth:
+            c = text[i]
+            if quote:
+                if c == '\\':
+                    i += 1
+                elif c == quote:
+                    quote = None
+            elif c in '"\'':
+                quote = c
+            elif c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+            i += 1
+        while text[i] in ' \t\n':
+            i += 1
+        if text[i] != ';':
+            fail(f'an asm statement at offset {m.start()} does not end with ";"')
+        out.append(text[at:m.start()] + 'wex_shim_unemulated("inline PTX");')
+        at, n = i + 1, n + 1
+
+
+def wnr4_copy(source, out):
+    """The WNR4 headers the bridge includes, as host C++ that compiles (see the module comment)."""
+    folder = os.path.join(out, 'third_party', 'wnr4')
+    os.makedirs(folder, exist_ok=True)
+    for name in WNR4_C:
+        with open(os.path.join(source, 'third_party', 'wnr4', name), 'rb') as f:
+            data = f.read()
+        with open(os.path.join(folder, name), 'wb') as f:
+            f.write(data)
+    for name, *expected in WNR4_CUDA:
+        with open(os.path.join(source, 'third_party', 'wnr4', name), 'rb') as f:
+            text = f.read().decode('utf-8')
+        counts = [text.count(RULES[0][2])]
+        text = text.replace(RULES[0][2], RULES[0][3])
+        text, n = re.subn(RULES[1][2], RULES[1][3], text)
+        counts.append(n)
+        text, n = re.subn(WNR4_DYNAMIC[0], WNR4_DYNAMIC[1], text)
+        counts.append(n)
+        text, n = re.subn(WNR4_SHARED[0], WNR4_SHARED[1], text)
+        counts.append(n)
+        text, n = unemulate_asm(text)
+        counts.append(n)
+        if counts != expected:
+            fail(f'c/third_party/wnr4/{name}: {counts} matches of the rules (include, launch, dynamic shared memory, '
+                 f'shared memory, asm), {expected} expected; the source changed, so cuda_host.py has to be checked')
+        rest = left_over(text)
+        if rest:
+            fail(f'c/third_party/wnr4/{name}: left after the rewrite: ' + ', '.join(rest))
+        with open(os.path.join(folder, name), 'wb') as f:
+            f.write(text.encode('utf-8'))
 
 
 def main():
@@ -89,7 +164,9 @@ def main():
         f.write(header.encode('utf-8'))
     with open(os.path.join(out, 'tools', 'wex_cuda_bridge.cu'), 'wb') as f:
         f.write(bridge)
-    print('host C++ copy of c/wex_cuda.cuh: rewrote ' + ', '.join(done) + '; c/tools/wex_cuda_bridge.cu copied unchanged')
+    wnr4_copy(source, out)
+    print('host C++ copy of c/wex_cuda.cuh: rewrote ' + ', '.join(done) + '; c/tools/wex_cuda_bridge.cu copied unchanged; '
+          'c/third_party/wnr4/ copied, its CUDA headers to compile only')
 
 
 if __name__ == '__main__':
