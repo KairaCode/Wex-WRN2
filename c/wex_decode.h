@@ -53,11 +53,36 @@ uint64_t coli_wex_cuda_device_decode_count(void);
  * model again is a no-op); the CPU decoder and the CUDA helper both use it.
  * Returns 0 and the model id, or -1 for an invalid blob or a full registry. */
 int coli_wex_register_model(const unsigned char *blob, size_t bytes, uint32_t *id);
+/* WNR4 (codec 8, kind MX) model registry: same lifetime and error codes. */
+int coli_wex_register_wnr4_model(const unsigned char *blob, size_t bytes, uint32_t *id);
+/* WNR4-I4 (codec 8, kind 3 = I4, int4-g64 experts) model registry and decode. */
+int coli_wex_register_wnr4_i4_model(const unsigned char *blob, size_t bytes, uint32_t *id);
+int coli_wex_cuda_nr4_i4_available(void);
+int coli_wex_cuda_nr4_i4_device_available(void);
+int coli_wex_decode_wnr4_i4_batch_to_host(int n, uint32_t nmat, const uint32_t *rows, const uint32_t *cols,
+                                          uint32_t pairs, const unsigned char *const *records,
+                                          const size_t *totals, const uint32_t *owners, int device,
+                                          unsigned char *const *dst, int *status);
+int coli_wex_decode_wnr4_i4_batch_to_device(int n, uint32_t nmat, const uint32_t *rows, const uint32_t *cols,
+                                            uint32_t pairs, const unsigned char *const *records,
+                                            const size_t *totals, const uint32_t *owners, int device,
+                                            unsigned char *const *dst_dev, int *status);
+int coli_wex_decode_wnr4_i4_record(uint32_t nmat, const uint32_t *rows, const uint32_t *cols, uint32_t pairs,
+                                   const unsigned char *record, size_t total, uint32_t owner,
+                                   unsigned char *dst, size_t dst_cap);
+/* WNR4-GG (codec 8, kind 2 = GG, GGUF Q2_0/IQ4_NL experts) model registry and decode. */
+int coli_wex_register_wnr4_gg_model(const unsigned char *blob, size_t bytes, uint32_t *id);
+int coli_wex_cuda_nr4_gg_available(void);
+int coli_wex_decode_wnr4_gg_batch_to_host(int n, uint32_t nseg, const uint32_t *types, const uint32_t *seg_bytes,
+                                          const unsigned char *const *records, const size_t *totals,
+                                          const uint32_t *owners, int device, unsigned char *const *dst, int *status);
 /* 1 when the CUDA helper decodes WNR2 records (direct to VRAM included). */
 int coli_wex_cuda_nr2_available(void);
 /* 1 when it also decodes WNR3 records (codec 5, helper feature 16). WNR3
  * records go to the batch API only when this is 1. */
 int coli_wex_cuda_nr3_available(void);
+/* 1 when it also decodes WNR4 records (codec 8, helper feature 64). */
+int coli_wex_cuda_nr4_available(void);
 /* Every container open path calls this once: 1 (and a stderr line, prefixed
  * by `who`) when a canonical-zero (header flag 64) container must be refused
  * because DSV4_CUDA_MOE_MASKED != 0 selects the masked DeepGEMM MoE path, which
@@ -89,12 +114,11 @@ int coli_wex_cuda_decode_batch_to_host(int n, const WexEntry *const *entries,
                                        const unsigned char *const *records, int device,
                                        unsigned char *const *dst, int *status);
 
-/* Batched decode to host scratch buffers (helper feature 256; bits 64 and 128 are
- * reserved for WNR4): like coli_wex_cuda_decode_batch_to_host, but on error
- * (status[i] != 0) dst[i] may be overwritten, and dst[i] must not overlap any
- * records[j]. Avoids the second host sync when the helper exports feature 256;
- * gracefully falls back to coli_wex_cuda_decode_batch_to_host on older helpers. */
-#define COLI_WEX_CUDA_BATCH_HOST_SCRATCH 256u
+/* Batched decode to host into caller-owned temporary scratch buffers (helper feature 256):
+ * like coli_wex_cuda_decode_batch_to_host, but on error (status[i] != 0) dst[i] may be
+ * overwritten, and dst[i] must not overlap any records[j]. Eliminates the intermediate GPU
+ * sync when the helper exports feature 256; falls back to coli_wex_cuda_decode_batch_to_host
+ * on older helpers without feature 256. */
 int coli_wex_cuda_batch_host_scratch_available(void);
 int coli_wex_cuda_decode_batch_to_host_scratch(int n, const WexEntry *const *entries,
                                                const unsigned char *const *records, int device,

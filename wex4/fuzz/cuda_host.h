@@ -53,8 +53,9 @@
  * when it is queued. cudaMemcpyAsync checks its kind against the memory it is given. A destroyed stream is
  * freed once its queued work has run. Not emulated: an operation that overlaps another one, the legacy default
  * stream's implicit synchronization (stream 0 is an ordinary stream here; the bridge uses non-blocking streams
- * only), several devices, peer access, timing, memory that is mapped or managed, and the GPU's memory model
- * beyond the order of the operations.
+ * only), several devices, peer access, timing, memory that is mapped or managed, the GPU's memory model
+ * beyond the order of the operations, and what only the bridge's WNR4 path calls (CUDA graphs, cudaMemcpy,
+ * cudaStreamQuery, cudaPointerGetAttributes: declared at the end of this file, and a call stops the program).
  *
  * What a run proves is the decoding logic and the order of the host's calls, not the GPU, its compiler or its
  * timing. */
@@ -97,7 +98,7 @@ static inline uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, u
 
 enum cudaError {
     cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorMemoryAllocation = 2, cudaErrorInvalidConfiguration = 9,
-    cudaErrorInvalidDevice = 101, cudaErrorInvalidResourceHandle = 400
+    cudaErrorInvalidDevice = 101, cudaErrorInvalidResourceHandle = 400, cudaErrorUnknown = 999
 };
 typedef enum cudaError cudaError_t;
 enum cudaMemcpyKind {
@@ -105,7 +106,10 @@ enum cudaMemcpyKind {
     cudaMemcpyDefault = 4
 };
 enum cudaFuncAttribute { cudaFuncAttributeMaxDynamicSharedMemorySize = 8 };
-enum cudaDeviceAttr { cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+/* cudaDevAttrMultiProcessorCount: only the WNR4 host code names it; cudaDeviceGetAttribute refuses it */
+enum cudaDeviceAttr {
+    cudaDevAttrMultiProcessorCount = 16, cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76
+};
 #define cudaStreamNonBlocking 0x01u
 #define cudaEventDisableTiming 0x02u
 #define cudaHostRegisterPortable 0x01u
@@ -783,5 +787,44 @@ template<class... P> static inline WexShimLaunch<P...> wex_shim_launch(void (*ke
     l.kernel = kernel; l.grid = grid; l.block = block; l.dynamic_bytes = dynamic_bytes; l.stream = stream;
     return l;
 }
+
+/* ---- the bridge's WNR4 path: declared so that it compiles, not emulated ------------------------- */
+/* Only the WNR4 code of c/tools/wex_cuda_bridge.cu calls what follows (its tables, its CUDA graphs, its pinned-
+ * memory test). The harness feeds no WNR4 record, so a call stops it, as the WNR4 kernels do (cuda_host.py). */
+#define WEX_SHIM_WNR4(what) wex_shim_fail(what ": the WNR4 path of the bridge is not emulated")
+template<class T> static inline cudaError_t cudaMalloc(T **p, size_t n) { return cudaMalloc((void **)p, n); }
+static inline cudaError_t cudaMemcpy(void *, const void *, size_t, cudaMemcpyKind) { WEX_SHIM_WNR4("cudaMemcpy"); }
+static inline cudaError_t cudaStreamQuery(cudaStream_t) { WEX_SHIM_WNR4("cudaStreamQuery"); }
+enum cudaMemoryType { cudaMemoryTypeUnregistered = 0, cudaMemoryTypeHost = 1, cudaMemoryTypeDevice = 2 };
+struct cudaPointerAttributes { cudaMemoryType type; int device; void *devicePointer, *hostPointer; };
+static inline cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *, const void *) {
+    WEX_SHIM_WNR4("cudaPointerGetAttributes");
+}
+typedef struct WexShimGraph *cudaGraph_t;
+typedef struct WexShimGraphExec *cudaGraphExec_t;
+typedef struct WexShimGraphNode *cudaGraphNode_t;
+struct cudaKernelNodeParams {
+    void *func; dim3 gridDim, blockDim; unsigned int sharedMemBytes; void **kernelParams, **extra;
+};
+enum cudaGraphNodeType { cudaGraphNodeTypeKernel = 0, cudaGraphNodeTypeEmpty = 6 };
+enum cudaStreamCaptureMode {
+    cudaStreamCaptureModeGlobal = 0, cudaStreamCaptureModeThreadLocal = 1, cudaStreamCaptureModeRelaxed = 2
+};
+static inline cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { WEX_SHIM_WNR4("cudaStreamBeginCapture"); }
+static inline cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t *) { WEX_SHIM_WNR4("cudaStreamEndCapture"); }
+static inline cudaError_t cudaGraphGetNodes(cudaGraph_t, cudaGraphNode_t *, size_t *) { WEX_SHIM_WNR4("cudaGraphGetNodes"); }
+static inline cudaError_t cudaGraphNodeGetType(cudaGraphNode_t, cudaGraphNodeType *) { WEX_SHIM_WNR4("cudaGraphNodeGetType"); }
+static inline cudaError_t cudaGraphKernelNodeGetParams(cudaGraphNode_t, cudaKernelNodeParams *) {
+    WEX_SHIM_WNR4("cudaGraphKernelNodeGetParams");
+}
+static inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t *, cudaGraph_t, cudaGraphNode_t *, char *, size_t) {
+    WEX_SHIM_WNR4("cudaGraphInstantiate");
+}
+static inline cudaError_t cudaGraphExecKernelNodeSetParams(cudaGraphExec_t, cudaGraphNode_t, const cudaKernelNodeParams *) {
+    WEX_SHIM_WNR4("cudaGraphExecKernelNodeSetParams");
+}
+static inline cudaError_t cudaGraphLaunch(cudaGraphExec_t, cudaStream_t) { WEX_SHIM_WNR4("cudaGraphLaunch"); }
+static inline cudaError_t cudaGraphExecDestroy(cudaGraphExec_t) { WEX_SHIM_WNR4("cudaGraphExecDestroy"); }
+static inline cudaError_t cudaGraphDestroy(cudaGraph_t) { WEX_SHIM_WNR4("cudaGraphDestroy"); }
 
 #endif /* WEX_FUZZ_CUDA_HOST_H */

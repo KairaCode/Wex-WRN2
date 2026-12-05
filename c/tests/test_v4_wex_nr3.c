@@ -15,7 +15,8 @@
  * memory and relies on FAKE_WEX_UNAVAILABLE, which only the fake answers.
  * Built with -DV4_WEX_PREWARM_TEST (tests/test_v4_wex_prewarm), it runs only the
  * V4.1 tier prewarm checks instead: the default loop against V4_PREWARM_BATCH=1
- * (check_prewarm). */
+ * (check_prewarm). Built with -DV4_WEX_WNR4_TEST (tests/test_v4_wex_wnr4), only the
+ * WNR4-MX checks: codec-8 records in the strict and the pre-bit header form (run_wnr4). */
 #define main unused_merged_test_main
 #include "test_deepseek_v4.c"
 #undef main
@@ -30,6 +31,7 @@ int main(void) {
 #include <direct.h>
 #include "../wex_decode.h"
 #include "../wex4.h"
+#include "wnr4_fixture.h"
 #include "../v4_wex_crc_policy.h"   /* V4_WEX_CRC_DEMAND and its kinds: the Windows build of this unit does not see them through the engine's include */
 
 int coli_v4_test_wex_active(ColiExpertStore *store);
@@ -821,6 +823,56 @@ static void run_wex4(const Container *c, int cz) {
            "foreign records and the masked path handled as for WEX3.\n", cz ? " canonical-zero" : "");
 }
 
+/* WNR4-MX records (WEX4 codec 8), decoded on the CPU (the fake helper has no WNR4): the container's slabs
+ * differ from the safetensors bytes in one scale each, so the bytes tell which one served. The strict header
+ * form (required_features bit 0x4; bit 0x1 and VALUE_EXACT under canonical zero) and the pre-bit one
+ * (WEX4-SPEC 7.3.1: required 0, the canonical-zero form only in each record's flag byte) serve the same
+ * bytes. With the bit the form comes from the hashed index: records that are not in it fall back, and a file
+ * that mixes the two is refused. A pre-bit file takes it from its first record, whose bytes must then match
+ * their SHA-256 in the index, or the container is refused. */
+static void check_views(ColiExpertStore *store, const int want[EXPERTS]);
+static void check_cpu(const int want[EXPERTS], int active) {
+    ColiExpertStore *store = open_store();
+    assert(coli_v4_test_wex_active(store) == active);
+    check_views(store, want);
+    store->ops->destroy(store);
+}
+static void run_wnr4(int cz) {
+    static unsigned char slabs[EXPERTS][RAW];
+    const uint64_t strict = WEX4_REQ_WNR4_EXPERT | (cz ? WEX4_REQ_VALUE_EXACT : 0u);
+    int all[EXPERTS] = {1, 1, 1, 1}, none[EXPERTS] = {0}, first_bad[EXPERTS] = {0, 1, 1, 1};
+    Wnr4Fixture f;
+    memcpy(slabs, source, sizeof slabs);
+    for (int i = 0; i < EXPERTS; i++) slabs[i][0] ^= 1u;
+    for (int pre_bit = 0; pre_bit < 2; pre_bit++) {
+        wnr4_fixture_build(&f, EXPERTS, ROWS, SCALE_COLS, slabs[0], cz, pre_bit ? 0u : strict, wnr3[0]);
+        assert(memcmp(wnr3, source, sizeof source) && (cz || !memcmp(wnr3, slabs, sizeof slabs)));
+        write_file(wex_path, f.data, f.bytes);
+        check_cpu(all, 1);
+        setenv("COLI_WEX_ROOT", f.root, 1);                /* the root pinned: every record's first read is hashed */
+        check_cpu(all, 1);
+        unsetenv("COLI_WEX_ROOT");
+        f.data[f.record_at[0] + f.stored[0] / 2u] ^= 0x10u;   /* a flipped byte inside record 0 */
+        write_file(wex_path, f.data, f.bytes);
+        check_cpu(pre_bit ? none : first_bad, !pre_bit);
+        free(f.data);
+    }
+    /* strict, but the index and the records disagree on canonical zero: every record falls back */
+    wnr4_fixture_build(&f, EXPERTS, ROWS, SCALE_COLS, slabs[0], cz, strict ^ WEX4_REQ_VALUE_EXACT, NULL);
+    for (int i = 0; i < EXPERTS && !cz; i++) f.data[f.entry_at[i] + 18u] |= WEX4_REC_VALUE_EXACT;
+    wex4_fixture_reseal(f.data, f.root);
+    write_file(wex_path, f.data, f.bytes);
+    check_cpu(none, 1);
+    f.data[f.entry_at[2] + 18u] ^= WEX4_REC_VALUE_EXACT;   /* and VALUE_EXACT on some records only: refused */
+    f.data[8] |= WEX4_REQ_VALUE_EXACT;
+    wex4_fixture_reseal(f.data, f.root);
+    write_file(wex_path, f.data, f.bytes);
+    check_cpu(none, 0);
+    free(f.data);
+    printf("WNR4-MX%s on the engine store: strict and pre-bit header forms serve the same bytes; canonical zero from the "
+           "hashed index (pre-bit: the first record, hashed); mismatched and mixed files handled.\n", cz ? " canonical-zero" : "");
+}
+
 static ColiExpertStore *open_store(void) {
     char error[256] = {0};
     ColiDeepSeekV4ExpertStoreOptions options = {directory, 1, EXPERTS, (uint64_t)EXPERTS * RAW, -1, UINT64_MAX, 0, 0, 0};
@@ -1231,6 +1283,20 @@ int main(int argc, char **argv) {
     assert(remove(wex_path) == 0);
     assert(!scratch_remove(directory, st_path));
     puts("ALL V4 TIER PREWARM BATCH TESTS PASSED");
+    return 0;
+#endif
+#ifdef V4_WEX_WNR4_TEST
+    for (int cz = 0; cz < 2; cz++) {
+        Container c;
+        build_container(cz, &c);   /* the slabs (source) behind the safetensors file */
+        write_safetensors();
+        run_wnr4(cz);
+        for (int i = 0; i < EXPERTS; i++) free(c.records[i]);
+        free(c.data);
+    }
+    assert(remove(wex_path) == 0);
+    assert(!scratch_remove(directory, st_path));
+    puts("ALL V4 WNR4 ENGINE STORE TESTS PASSED");
     return 0;
 #endif
     run_profile(0);

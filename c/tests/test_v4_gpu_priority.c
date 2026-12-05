@@ -154,6 +154,26 @@ int main(void) {
     assert(!coli_deepseek_v4_expert_store_open(&options,&store,error,sizeof(error)));
     assert(coli_v4_expert_store_frequency_pending(store,key)==coli_v4_expert_store_frequency(store,key));
     store->ops->destroy(store);
+    /* V4_HEAT_DECAY=0.5,4 (Project Maya's lfu heat): live counts in 1/1024ths; a layer's counts
+     * halve once per 4 credited routings of it, at the forward's tick, never between ticks */
+    setenv("V4_HEAT_DECAY","0.5,4",1);
+    assert(!coli_deepseek_v4_expert_store_open(&options,&store,error,sizeof(error)));
+    for (int i=0;i<3;i++) coli_v4_expert_store_note_routed(store,key);
+    assert(coli_v4_expert_store_frequency(store,key)==3*1024);
+    assert(coli_v4_expert_store_frequency_pending(store,key)==4*1024);
+    coli_v4_heat_tick(store);   /* 3 routings < 4: no decay */
+    assert(coli_v4_expert_store_frequency(store,key)==3*1024);
+    coli_v4_expert_store_note_routed(store,key);
+    assert(coli_v4_expert_store_frequency(store,key)==4*1024);
+    coli_v4_heat_tick(store);
+    assert(coli_v4_expert_store_frequency(store,key)==2*1024);
+    for (int i=0;i<8;i++) coli_v4_expert_store_note_routed(store,(ColiExpertKey){0,5});
+    coli_v4_heat_tick(store);   /* two periods: x0.25 */
+    assert(coli_v4_expert_store_frequency(store,key)==512);
+    assert(coli_v4_expert_store_frequency(store,(ColiExpertKey){0,5})==2*1024);
+    store->ops->destroy(store);
+    assert(coli_v4_heat_unit==1);
+    unsetenv("V4_HEAT_DECAY");
     char usage[600]; snprintf(usage,sizeof(usage),"%s/.coli_usage",directory);
     assert(!unlink(usage));
     assert(!scratch_remove(directory,path));
