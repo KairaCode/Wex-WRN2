@@ -98,7 +98,10 @@ echo "[libwex] Building & running test_libwex_io..."
 echo "[libwex] Building & running test_libwex_c..."
 # shellcheck disable=SC2086
 "${CC}" "${BASE_CFLAGS[@]}" "${LIBWEX_DIR}/tests/test_libwex_c.c" "${CORE_SRCS[@]}" ${SYS_LDFLAGS} -o "${BUILD_DIR}/test_libwex_c${EXE_EXT}"
-(cd "${BUILD_DIR}" && "./test_libwex_c${EXE_EXT}" --lib "./libwex${LIB_EXT}")
+# A stand-in GPU helper (one device, no decoder) for the helper-discovery cases of test_libwex_c
+# shellcheck disable=SC2086
+"${CC}" "${BASE_CFLAGS[@]}" ${DLL_CFLAGS} ${SHARED_FLAGS} "${LIBWEX_DIR}/tests/fake_wex_dev.c" -o "${BUILD_DIR}/fake_wex_dev${LIB_EXT}"
+(cd "${BUILD_DIR}" && "./test_libwex_c${EXE_EXT}" --lib "./libwex${LIB_EXT}" --fake-dev "./fake_wex_dev${LIB_EXT}")
 
 echo "[libwex] Building & running colibri shim test..."
 # shellcheck disable=SC2086

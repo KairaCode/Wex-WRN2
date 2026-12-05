@@ -141,16 +141,20 @@ if(WEX_BUILD_TESTS)
         target_link_libraries(test_libwex_c PRIVATE OpenMP::OpenMP_C)
     endif()
 
+    # stand-in GPU helper (one device, no decoder) for the helper-discovery cases of test_libwex_c
+    add_library(fake_wex_dev MODULE tests/fake_wex_dev.c)
+    target_include_directories(fake_wex_dev PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
     if(WEX_BUILD_SHARED)
         add_test(
             NAME test_libwex_c
-            COMMAND test_libwex_c --lib $<TARGET_FILE:wex>
+            COMMAND test_libwex_c --lib $<TARGET_FILE:wex> --fake-dev $<TARGET_FILE:fake_wex_dev>
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         )
     else()
         add_test(
             NAME test_libwex_c
-            COMMAND test_libwex_c
+            COMMAND test_libwex_c --fake-dev $<TARGET_FILE:fake_wex_dev>
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         )
     endif()
