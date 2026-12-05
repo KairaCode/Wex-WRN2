@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Copyright 2026 Ludovico Zanichelli */
 /* WNR4 CPU tests: round trips of synthetic MX/NV slabs (partial tiles, G 1..256, ceil form, CZ),
- * negative cases (CZ nibble 8, ceil underflow, header fields, owner, model) and a mutation fuzz:
+ * the 32-lane MX decode path (pb, G, CZ and ceil-form matrix, corrupted tiles), negative cases (CZ nibble 8, ceil underflow, header fields, owner, model) and a mutation fuzz:
  * every mutated record must be refused or decode to the exact expected bytes.
  *   gcc -O2 -fopenmp wnr4/tests/test_wnr4.c -o test_wnr4 && ./test_wnr4 [fuzz_iterations] */
 #include "../wnr4.h"
@@ -267,11 +267,95 @@ static void test_prepare(void) {
     printf("prepare tests done\n");
 }
 
+/* The 32-lane MX path of wnr4_decode_tile (taken for every kind-MX tile; its unchecked inner loops run
+ * when CZ is off and the tile has words left for a full round, the checked ones otherwise).
+ * Covers pb 1/5, G 1/7/8/32/64, CZ off/on and three ceil forms (mask 0, all matrices 7, mixed 5),
+ * on cell counts with full rounds (64), partial rounds and tail lanes (1, 3, 33, 65, 357, 1000).
+ * The decode is lossless, so it must return the encoder's input; a corrupted tile must be refused. */
+static void test_mx_fastpath(void) {
+    static const uint32_t Gs[] = {1, 7, 8, 32, 64}, pbs[] = {1, 5};
+    static const uint32_t geos[][4] = {{25, 40, 21, 17}, {1, 1, 1, 3}, {3, 11, 5, 13}, {2, 32, 1, 64}};
+    static const uint32_t want_mask[3] = {0u, 7u, 5u};
+    uint32_t gi, pi, cz, form, k;
+    int runs = 0, refused = 0;
+    for (gi = 0; gi < sizeof(geos) / sizeof(geos[0]); gi++) {
+        Wnr4Geo g;
+        geo_mx(&g, geos[gi][0], geos[gi][1], geos[gi][2], geos[gi][3]);
+        unsigned char *src = malloc(g.raw), *coded = malloc(g.raw), *out = malloc(g.raw);
+        size_t cap = (size_t)g.raw * 3u + 65536u;
+        unsigned char *rec = malloc(cap), *bad = malloc(cap);
+        for (pi = 0; pi < 2u; pi++)
+            for (cz = 0; cz < 2u; cz++)
+                for (form = 0; form < 3u; form++) {
+                    const uint32_t pb = pbs[pi];
+                    size_t mb = wnr4_model_bytes(0, pb);
+                    unsigned char *blob = malloc(mb), a[3];
+                    uint64_t *counts = calloc(wnr4_counts_words(0, pb), 8);
+                    uint32_t flags, m, i;
+                    Wnr4Model model;
+                    make_slab(&g, src, (int)cz, form != 0u);
+                    if (form == 2u) {   /* a block of max 5 in matrix 1 fails its ceil gate: mask 5 */
+                        memset(src + g.woff[1], 0x11, 16u);
+                        src[g.woff[1]] = 0x15u;
+                    }
+                    memcpy(coded, src, g.raw);
+                    flags = (form ? ceil_forward(&g, coded) : 0u) | (cz ? WNR4_FLAG_CZ : 0u);
+                    CHECK((flags & 7u) == want_mask[form], "mx fast path geo %u form %u: ceil mask %u", gi, form, flags & 7u);
+                    for (m = 0; m < 3u; m++) a[m] = wnr4_anchor(coded + g.soff[m], g.scount[m]);
+                    wnr4_count(&g, coded, a, pb, counts);
+                    wnr4_model_build(0, pb, counts, blob);
+                    CHECK(!wnr4_model_open(blob, mb, &model), "mx fast path geo %u pb %u: model", gi, pb);
+                    for (k = 0; k < sizeof(Gs) / sizeof(Gs[0]); k++) {
+                        const uint32_t owner = 0x00070000u + 16u * gi + 8u * pi + 4u * cz + form;
+                        size_t n = wnr4_encode(&model, &g, coded, flags, owner, Gs[k], rec, cap);
+                        Wnr4Record r;
+                        uint32_t err, t;
+                        CHECK(n && !(n & 4095u), "mx fast path geo %u pb %u cz %u form %u G=%u: encode", gi, pb, cz, form, Gs[k]);
+                        if (!n) continue;
+                        memset(out, 0xA5, g.raw);
+                        err = wnr4_decode(&model, &g, rec, n, owner, out, 2);
+                        CHECK(!err && !memcmp(out, src, g.raw), "mx fast path geo %u pb %u cz %u form %u G=%u: round trip (err %u)",
+                              gi, pb, cz, form, Gs[k], err);
+                        runs++;
+                        /* corrupt the last tile (the one with a partial round): a lane state, the first,
+                         * middle and last u16 word of its stream; every copy must be refused */
+                        if (wnr4_parse(rec, n, &g, &r)) { CHECK(0, "mx fast path: parse"); continue; }
+                        t = r.ntiles - 1u;
+                        {
+                            const uint32_t o0 = wnr4_u32(r.offsets + 4u * t), o1 = wnr4_u32(r.offsets + 4u * t + 4u);
+                            const size_t base = (size_t)(r.data - rec) + o0, nw = (o1 - o0 - WNR4_TILE_STATE_BYTES) / 2u;
+                            size_t at[4];
+                            int na = 0;
+                            at[na++] = base + 4u * 3u + 1u;
+                            if (nw) {
+                                at[na++] = base + WNR4_TILE_STATE_BYTES;
+                                at[na++] = base + WNR4_TILE_STATE_BYTES + 2u * (nw / 2u);
+                                at[na++] = base + WNR4_TILE_STATE_BYTES + 2u * (nw - 1u) + 1u;
+                            }
+                            for (i = 0; i < (uint32_t)na; i++) {
+                                memcpy(bad, rec, n);
+                                bad[at[i]] ^= 0x10u;
+                                err = wnr4_decode(&model, &g, bad, n, owner, out, 1);
+                                CHECK(err != 0u, "mx fast path geo %u pb %u cz %u form %u G=%u: corrupted tile byte %u accepted",
+                                      gi, pb, cz, form, Gs[k], (unsigned)at[i]);
+                                refused += err != 0u;
+                            }
+                        }
+                    }
+                    wnr4_model_free(&model);
+                    free(blob); free(counts);
+                }
+        free(src); free(coded); free(out); free(rec); free(bad);
+    }
+    printf("mx fast path: %d round trips OK, %d corrupted tiles refused\n", runs, refused);
+}
+
 int main(int argc, char **argv) {
     int fuzz = argc > 1 ? atoi(argv[1]) : 2000;
     static const uint32_t Gs[] = {1, 2, 3, 7, 32, 128, 256};
     Wnr4Geo g;
     test_prepare();
+    test_mx_fastpath();
     /* MX: matrices of 1000 cells (31.25 lanes-rounds at G=1), 357 cells (odd) */
     geo_mx(&g, 25, 40, 21, 17);
     roundtrip("mx-plain", &g, 1, 0, 0, Gs, 7, fuzz);
@@ -307,10 +391,12 @@ int main(int argc, char **argv) {
         Wnr4Model other;
         CHECK(!wnr4_model_open(blob, mb, &other) && other.id != model.id, "other model");
         CHECK(wnr4_decode(&other, &g, rec, n, 7, out, 1), "record decoded under another model");
+        wnr4_model_free(&other);
         /* corrupt model blob refused */
         blob[100] ^= 0xff; blob[101] ^= 0xff;
         CHECK(wnr4_model_open(blob, mb, &other), "corrupt model accepted");
         wnr4_model_free(&model);
+        free(src); free(out); free(rec); free(blob); free(counts);
         /* geometry: overlapping regions and huge counts are refused */
         {
             Wnr4Geo bad;

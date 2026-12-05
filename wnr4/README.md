@@ -4,7 +4,7 @@
 
 | File | What it is |
 |---|---|
-| `wnr4.h` | kinds 0 (MX, MXFP4 slabs) and 1 (NV, NVFP4 slabs): header-only C99 trainer, encoder, reference decoder (`wnr4_decode`) and batch decoder (`wnr4_decode_batch`) |
+| `wnr4.h` | kinds 0 (MX, MXFP4 slabs) and 1 (NV, NVFP4 slabs): header-only C99 trainer, encoder, reference decoder (`wnr4_decode`) and batch decoder (`wnr4_decode_batch`). For kind MX, `wnr4_decode_tile` decodes the cells of a round with one 32-lane loop per nibble position (CPU fast path, upstreamed from the engine's vendored copy on 2026-12-04; its unchecked inner loops run when CZ is off and the tile has enough words left for a full round), byte-identical in output and verdicts to the per-cell loop that kind NV still uses; no speed figure for it is tracked in this repository |
 | `wnr4_gg.h` | kind 2 (GG): the 18-byte blocks of the GGUF Q2_0 (ggml type 42) and IQ4_NL (20) slices of a GGUF routed-expert record in WNR4 tiles; every other slice is stored verbatim. Needs `wnr4.h` |
 | `wnr4_i4.h` | kind 3 (I4): int4-g64 expert records (1 to 3 matrices of signed int4 codes with one f32 scale per 64 inputs), the scales as indices into the lattice of an FP8 block-scaled source or escaped. Needs `wnr4.h` |
 | `wnr4_cuda.cuh` | CUDA decoder of kinds MX and NV: one warp per tile, one launch per batch, output straight into the caller's device destinations |
@@ -14,7 +14,7 @@
 | `tools/wnr4_gg_tools.c` | ctypes API of `wnr4_gg.h`, used by `wex4/wnr4gg.py` and its tests |
 | `tools/wnr4_i4_tools.c` | ctypes API of `wnr4_i4.h`, used by `wex4/wnr4i4.py` and its tests |
 | `tools/wnr4_cuda_bridge.cu` | prototype CUDA helper DLL for all four kinds (below) |
-| `tests/test_wnr4.c` | CPU tests of MX and NV: `wnr4_prepare`, round trips over G 1..256, partial tiles, ceil form, canonical zero, refusals, a mutation fuzz |
+| `tests/test_wnr4.c` | CPU tests of MX and NV: `wnr4_prepare`, round trips over G 1..256, partial tiles, ceil form, canonical zero, refusals, a mutation fuzz; the MX fast path over pb 1/5, G 1/7/8/32/64, CZ off/on and ceil masks 0/7/5, with corrupted tiles refused |
 | `tests/test_wnr4_gpu.cu` | GPU correctness matrix and L2-flushed RTX 5090 benchmark of MX and NV (`wnr4_cuda.cuh` v2 + ABI-6 bridge: direct launch, job-list, mixed-G fallback, sync/async2, fault isolation, negative cases) |
 | `tests/test_wnr4_gg.c` | CPU tests of GG: round trips, refusals, a mutation fuzz, known answers that pin the format bytes |
 | `tests/test_wnr4_gg_gpu.cu` | GPU test of GG through the helper on sampled GGUF experts, with kernel-only GB/s |
@@ -65,7 +65,7 @@ gcc -O2 -march=haswell -fopenmp -static -o bench_cpu research/wnr4-20261121/gpu/
 
 ## The helper (ABI 6)
 
-`tools/wnr4_cuda_bridge.cu` is a prototype, separate from the production helper `c/tools/wex_cuda_bridge.cu`. `wnr4_cuda_abi()` returns 6 since the I4 entry points were added (5 with the GG entry points, 4 before; the earlier entry points are unchanged). Records come from page-locked host memory and decode straight into caller-owned device memory; a record that fails reports -1 and its destination may hold partial data, so the caller must not use that slot.
+`tools/wnr4_cuda_bridge.cu` (ABI 6) is the standalone test and prototype helper of this folder. The engine does not load it: the maintainer's engine tree compiles vendored copies of the three kernels into its own helper (`src/colibri/c/tools/wex_cuda_bridge.cu` there, built from `third_party/wnr4/`, whose `VENDOR.txt` records the source commit and SHA-256 of each copy) and advertises them as helper features (`wex_cuda_helper_features()`): `wnr4_cuda.cuh` under feature 64 (`WEX_CUDA_FEATURE_WNR4`, MX and NV models), `wnr4_i4_cuda.cuh` under features 128 (`WEX_CUDA_FEATURE_WNR4_I4`, decode to host) and 1024 (`WEX_CUDA_FEATURE_WNR4_I4_DEV`, decode to device), and `wnr4_gg_cuda.cuh` under feature 512 (`WEX_CUDA_FEATURE_WNR4_GG`). The repository's own production-side helper is `c/tools/wex_cuda_bridge.cu`, which carried none of these four features on 2026-12-04 (see the note at the end of `sync-map.tsv`). `wnr4_cuda_abi()` returns 6 since the I4 entry points were added (5 with the GG entry points, 4 before; the earlier entry points are unchanged). Records come from page-locked host memory and decode straight into caller-owned device memory; a record that fails reports -1 and its destination may hold partial data, so the caller must not use that slot.
 
 | Entry point | Kinds | What it does |
 |---|---|---|
