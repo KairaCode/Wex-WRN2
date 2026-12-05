@@ -58,13 +58,15 @@ c/wex_palette.h	src/colibri/c/wex_palette.h
 # (third column), each with its reason; nothing else differs.
 # - taken from the source tree: its WNR4 read path (codec 8: kinds MX, I4, GG; helper features 64, 128, 512, 1024,
 #   feature value 2047 in c/tools/wex_cuda_bridge.cu), its WNR4 tests, and seven files new here: c/glm53_wex.h,
-#   c/inkling2/inkling_wex.h, c/qwen36_gguf_wex4.h, c/wex4_tensors.h (the WEX4 stores of the engines),
-#   c/tests/test_wex_wnr4.c with c/tests/wnr4_fixture.h (WNR4-MX read path on the CPU, no model, no GPU) and
-#   c/tests/test_v4_wex_crc_policy.c. The repo-only hunks this replaced are listed in the report.
+#   c/inkling2/inkling_wex.h, c/qwen36_gguf_wex4.h (the WEX4 expert stores of three engines), c/wex4_tensors.h
+#   (one tensor by name out of a WEX4 container), c/tests/test_wex_wnr4.c with c/tests/wnr4_fixture.h (WNR4-MX
+#   read path on the CPU, no model, no GPU) and c/tests/test_v4_wex_crc_policy.c. The repo-only hunks this
+#   replaced are listed in the report.
 # - c/third_party/wnr4/ holds the six WNR4 headers the files of c/ include (as in the source tree). wnr4/ stays the
 #   canonical copy: check_repo.py fails when a file here is not that file's bytes once the licence header is removed.
 # - kept rows: the reasons are in their third column. On purpose: c/expert_store_wex.c and c/tools/wex4_verify.c with
-#   their tests (strict here); owner decision pending: four files with the neutral wording of 4bcbaad.
+#   their tests (strict here); owner decision pending (D1 in the report): four files with the neutral wording of
+#   4bcbaad. Other rows, old and new, name the application; the report lists them.
 # Files of the source tree that look like format code and have no row, with the reason (check_repo.py prints it):
 # left out: src/colibri/c/tools/kaira_wex_convert.py: owner decision pending: the application's own converter (its progress events are the application's job protocol)
 # left out: src/colibri/c/tools/wnr4_mx_pack.py: duplicates wex4/wnr4mx.py and loads codec DLLs built in the source tree
