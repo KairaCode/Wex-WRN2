@@ -10,9 +10,11 @@ privacy pattern fail. Tracked files only: run it after `git add`.
   commits  with --commits RANGE (a git revision range, `origin/main..HEAD`), in place of the checks below:
            every commit of the range has a GitHub noreply address as author and as committer
            (`...@users.noreply.github.com`, or GitHub's own `noreply@github.com` on web merges and edits)
-           and no other address in its message (trailers included). A commit that fails is listed by
-           its short id and the fields at fault, never by the address. CI runs it on the commits of
-           every pull request.
+           and no other address in its message (trailers included). The privacy patterns below also
+           run over each message, its `Co-Authored-By:` / `Signed-off-by:` lines with a noreply address
+           left out: a profile path or a token fails, the others warn. A commit is listed by its short
+           id and the fields or pattern names at fault, never by the text found. CI runs it on the
+           commits of every pull request.
   links    every relative Markdown link (and html href/src/srcset) in every tracked .md resolves to
            a tracked path, and its #anchor, when it points into a Markdown page, to a heading of that
            page (GitHub's slugs) or an <a id/name>. Links inside research/<run>/ folders are frozen:
@@ -24,14 +26,20 @@ privacy pattern fail. Tracked files only: run it after `git add`.
            file to sync?), every row has the git blob id of <ref>:<tree path> (the file bytes, no
            filter applied), and line 1 names a commit of that tree in which the synced files are the
            ones of <ref>. A file equal to the tree's once this repository's licence header is
-           removed counts as identical (and is counted).
+           removed counts as identical (and is counted). A row with a third column `kept: <reason>`
+           differs on purpose: a warning with that reason, not an error. A comment line
+           `# left out: src/colibri/c/<path or folder/>: <reason>` gives the reason a source file
+           has no row. Always: every c/third_party/wnr4/<f> is the canonical wnr4/<f> (the same
+           bytes once the licence header is removed).
   licence  LICENSE and NOTICE are tracked, and every source file outside research/ (c/ included)
            names its licence with `SPDX-License-Identifier:` in its first 5 lines.
   privacy  one line per pattern, with count and first files. A user-profile path (binary files
            included), an e-mail address that is not a noreply one or an access token fails the
            check. Warnings: the words scratchpad / session id, session and temp paths, assistant
            and session words, a private IPv4 address, the login name and the machine name of whoever
-           runs the check. The warning patterns also search the tracked path of every file.
+           runs the check, and the names of WEX_PRIVATE_NAMES (a comma list set in the shell, never
+           committed: other machines and logins) under both of those. The warning patterns also
+           search the tracked path of every file.
            ALLOWED lists the few warning matches that stay, as (file, pattern, line id): the matches
            of that pattern on the first line of that file whose line_id() is that id are not counted.
            The id is a hash of the whole line (line end left out), so that this file does not repeat
@@ -58,6 +66,18 @@ OCTET = r'(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
 # names read from the environment at run time, so that they are never written into this file
 LOGIN = os.environ.get('USERNAME') or os.environ.get('USER') or '\0'
 HOST = os.environ.get('COMPUTERNAME') or os.environ.get('HOSTNAME') or socket.gethostname() or '\0'
+
+
+def private_names(value):
+    """The names of WEX_PRIVATE_NAMES (comma list, set in the shell, never committed): other machines and logins."""
+    return [n.strip() for n in value.split(',') if n.strip()]
+
+
+def names_pattern(*names):
+    return re.compile(r'(?i)\b(?:%s)\b' % '|'.join(map(re.escape, names)))
+
+
+PRIVATE = private_names(os.environ.get('WEX_PRIVATE_NAMES', ''))
 STRICT = 3   # the first three patterns have no match in the repository: one match fails the check
 PRIVACY = (
     ('profile path', re.compile(r'(?i)[\\/](?:users|home)[\\/]+[\w.-]+')),
@@ -74,8 +94,8 @@ PRIVACY = (
     # octets are capped at 255, so that a version such as 10.0.26300.1 is not an address
     ('private IPv4 address', re.compile(r'(?<![\d.])(?:10\.%s|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.%s\.%s(?!\.?\d)'
                                         % (OCTET, OCTET, OCTET))),
-    ('user name', re.compile(r'(?i)\b%s\b' % re.escape(LOGIN))),
-    ('machine name', re.compile(r'(?i)\b%s\b' % re.escape(HOST))),
+    ('user name', names_pattern(LOGIN, *PRIVATE)),
+    ('machine name', names_pattern(HOST, *PRIVATE)),
 )
 STRICT_NAMES = [name for name, _ in PRIVACY[:STRICT]]
 # the only addresses a commit may carry as author or committer; the second is GitHub's own committer (web merges and edits)
@@ -117,8 +137,8 @@ LITERALS = {
     'assistant / session words': ('claude', 'anthropic', 'opus', 'sonnet', 'haiku', 'codex', 'chatgpt', 'session',
                                   'agent', 'memory', 'toolu_', 'wf_'),
     'private IPv4 address': ('10.', '192.168', '172.'),
-    'user name': (fold(LOGIN) if LOGIN.isascii() else '',),
-    'machine name': (fold(HOST) if HOST.isascii() else '',),
+    'user name': tuple(fold(n) if n.isascii() else '' for n in (LOGIN, *PRIVATE)),
+    'machine name': tuple(fold(n) if n.isascii() else '' for n in (HOST, *PRIVATE)),
 }
 
 
@@ -205,15 +225,33 @@ def check_links(files):
     return not broken
 
 
+KEPT = re.compile(r'kept: (\S.*)')                  # optional third column: differs from the source on purpose
+LEFT_OUT = re.compile(r'# left out: (src/colibri/c/\S+): (\S.*)')   # comment line: a source file not mirrored, and why
+
+
 def parse_sync(text):
-    """(sha, date), rows and errors of sync-map.tsv."""
+    """(sha, date), rows, errors and left-out files {source path or folder/: reason} of sync-map.tsv. A row is
+    [c path, source path] or, with a third column `kept: <reason>`, [c path, source path, reason]."""
     lines = text.splitlines() or ['']
     head = re.fullmatch(r'# source_commit ([0-9a-f]{40}) (\d{4}-\d\d-\d\d)', lines[0])
     errors = [] if head else ['line 1 is not "# source_commit <40-hex sha> <YYYY-MM-DD>"']
     rows = [l.split('\t') for l in lines[1:] if l.strip() and not l.startswith('#')]
-    errors += [f'row is not c/<path><TAB>src/colibri/c/<path>: {" | ".join(r)}' for r in rows
-               if len(r) != 2 or not r[0].startswith('c/') or r[1] != 'src/colibri/' + r[0]]
-    return head.groups() if head else ('?', '?'), [r for r in rows if len(r) == 2], errors
+    bad = [r for r in rows if len(r) not in (2, 3) or not r[0].startswith('c/') or r[1] != 'src/colibri/' + r[0]
+           or (len(r) == 3 and not KEPT.fullmatch(r[2]))]
+    errors += [f'row is not c/<path><TAB>src/colibri/c/<path>[<TAB>kept: <reason>]: {" | ".join(r)}' for r in bad]
+    rows = [r[:2] + [m.group(1) for m in [KEPT.fullmatch(r[2])] if m] if len(r) == 3 else r for r in rows
+            if len(r) in (2, 3)]
+    left_out = dict(m.groups() for m in map(LEFT_OUT.fullmatch, lines[1:]) if m)
+    return head.groups() if head else ('?', '?'), rows, errors, left_out
+
+
+def left_out_reason(path, left_out):
+    """The reason a source file is not mirrored: its own entry, else that of the nearest folder (`dir/`) above it."""
+    while path:
+        if path in left_out:
+            return left_out[path]
+        path = path.rstrip('/').rpartition('/')[0] + '/' if '/' in path.rstrip('/') else ''
+    return None
 
 
 def without_licence(data):
@@ -233,13 +271,28 @@ def blob_id(data):
     return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
 
 
+def third_party_errors(files, read=read):
+    """c/third_party/wnr4/<f> is a copy of the canonical wnr4/<f>: the same bytes once the licence header is removed
+    (the source tree's c/ files include them from there)."""
+    errors = []
+    for copy in (f for f in files if f.startswith('c/third_party/wnr4/')):
+        canonical = copy[len('c/third_party/'):]
+        if canonical not in files:
+            errors.append(f'{copy}: {canonical} is not tracked')
+        elif without_licence(read(copy)) != without_licence(read(canonical)):
+            errors.append(f'{copy} differs from {canonical} (the canonical file: change that one, copy it here)')
+    return errors
+
+
 def check_mirror(files, source, ref):
-    (sha, date), rows, errors = parse_sync(read('sync-map.tsv').decode('utf-8'))
+    (sha, date), rows, errors, left_out = parse_sync(read('sync-map.tsv').decode('utf-8'))
     listed = [r[0] for r in rows]
+    kept = {r[0]: r[2] for r in rows if len(r) == 3}
     errors += [f'listed twice: {p}' for p in sorted(set(listed)) if listed.count(p) > 1]
     errors += [f'not tracked: {p}' for p in listed if p not in files]
     mirrored = [f for f in files if f.startswith('c/')]
     errors += [f'under c/ but not in sync-map.tsv: {f}' for f in mirrored if f not in listed]
+    errors += third_party_errors(files)
     note, warnings = f'recorded sync {sha[:12]} {date}; identity not checked (no --source)', []
     if source:
         def blobs(rev):
@@ -247,24 +300,30 @@ def check_mirror(files, source, ref):
             return {l.split('\t', 1)[1]: l.split()[2] for l in tree if l}
         theirs = blobs(ref)
         rows_of = {r[1] for r in rows}
-        warnings = [f'not mirrored (warning: a new file to sync?): {t}' for t in sorted(theirs)
-                    if t.startswith('src/colibri/c/') and WEX_NAME.search(t.rsplit('/', 1)[1]) and t not in rows_of]
+        new = [t for t in sorted(theirs)
+               if t.startswith('src/colibri/c/') and WEX_NAME.search(t.rsplit('/', 1)[1]) and t not in rows_of]
+        warnings = [f'not mirrored ({left_out_reason(t, left_out) or "a new file to sync?"}): {t}' for t in new]
         present = [r for r in rows if r[0] in files]
         ours = git('hash-object', '--no-filters', '--', *[r[0] for r in present]).split()
         # shortcut: the source tree does not carry the licence header yet; drop `headed` once its files have it
-        headed = [m for (m, t), blob in zip(present, ours)
-                  if theirs.get(t) != blob and theirs.get(t) == blob_id(without_licence(read(m)))]
-        differ = [(mine, their) for (mine, their), blob in zip(present, ours)
-                  if theirs.get(their) != blob and mine not in headed]
-        errors += [f'{"differs from" if t in theirs else "missing in"} source {ref}: {m} <- {t}' for m, t in differ]
+        headed = [r[0] for r, blob in zip(present, ours)
+                  if theirs.get(r[1]) != blob and theirs.get(r[1]) == blob_id(without_licence(read(r[0])))]
+        differ = [(r[0], r[1]) for r, blob in zip(present, ours) if theirs.get(r[1]) != blob and r[0] not in headed]
+        errors += [f'{"differs from" if t in theirs else "missing in"} source {ref}: {m} <- {t}' for m, t in differ
+                   if m not in kept or t not in theirs]
+        warnings = [f'kept (differs from source {ref} on purpose): {m} <- {t}: {kept[m]}' for m, t in differ
+                    if m in kept and t in theirs] + warnings
+        warnings += [f'kept but identical to source {ref} (drop its third column): {r[0]}' for r in present
+                     if r[0] in kept and r[0] not in dict(differ)]
         try:   # line 1 must name a commit in which the synced files are the ones of <ref>
             then = blobs(sha) if sha != '?' else theirs
-            errors += [f'line 1 is stale: {t} changed in the source tree after {sha[:12]}' for _, t in rows if then.get(t) != theirs.get(t)]
+            errors += [f'line 1 is stale: {r[1]} changed in the source tree after {sha[:12]}' for r in rows
+                       if then.get(r[1]) != theirs.get(r[1])]
         except subprocess.CalledProcessError:
             errors.append(f'line 1: the source tree has no commit {sha}')
         note = (f'{len(present) - len(differ)} identical to source {ref} {git("rev-parse", ref, cwd=source)[:12]} '
                 f'(recorded sync {sha[:12]} {date}; {len(headed)} of them once the licence header the source lacks '
-                f'is removed)')
+                f'is removed), {len([m for m, _ in differ if m in kept])} kept')
     print(f'mirror   {"FAIL" if errors else "ok"}: {len(rows)} rows in sync-map.tsv, {len(mirrored)} files under c/, '
           f'{note}, {len(errors)} errors, {len(warnings)} warnings')
     print(''.join(f'    {e}\n' for e in errors + warnings), end='')
@@ -351,19 +410,34 @@ def commit_mail_errors(author, committer, message):
             + ['message'] * bool(PRIVACY[1][1].search(message.replace('<support@github.com>', ''))))
 
 
+NOREPLY_TRAILER = re.compile(r'(?i)^(?:co-authored-by|signed-off-by):[^\n]*<[^<>\n]*noreply[^<>\n]*>[ \t]*$', re.M)
+
+
+def message_privacy(message):
+    """The privacy patterns (e-mail aside: commit_mail_errors counts it) that match a commit message, its
+    `Co-Authored-By:` and `Signed-off-by:` lines with a noreply address left out."""
+    text = NOREPLY_TRAILER.sub('', message)
+    return [name for name, p in PRIVACY if name != 'e-mail' and p.search(text)]
+
+
 def check_commits(rev_range):
-    """Every commit of the range. The address itself is never printed: the output of CI is public too."""
+    """Every commit of the range. The address itself is never printed: the output of CI is public too; nor is the
+    text a privacy pattern found in a message, only the pattern's name."""
     try:
         log = git('log', '-z', '--format=%h%x1f%ae%x1f%ce%x1f%B', rev_range, '--')
     except subprocess.CalledProcessError:
         print(f'commits  FAIL: git cannot list {rev_range} (a shallow clone? fetch the full history)')
         return False
     commits = [c.split('\x1f', 3) for c in log.split('\0') if c]
-    bad = [(c[0], commit_mail_errors(*c[1:])) for c in commits]
+    bad = [(c[0], commit_mail_errors(*c[1:]) + [f'message: {n}' for n in message_privacy(c[3]) if n in STRICT_NAMES])
+           for c in commits]
     bad = [f'{sha}: {", ".join(fields)}' for sha, fields in bad if fields]
+    warn = [(c[0], [n for n in message_privacy(c[3]) if n not in STRICT_NAMES]) for c in commits]
+    warn = [f'{sha}: message: {", ".join(names)} (warning)' for sha, names in warn if names]
     print(f'commits  {"FAIL" if bad else "ok"}: {len(commits)} commits in {rev_range}, {len(bad)} with an author or '
-          f'committer address that is not a GitHub noreply one, or another address in the message')
-    print(''.join(f'    {b}\n' for b in bad), end='')
+          f'committer address that is not a GitHub noreply one, another address, a profile path or a token in the '
+          f'message; {len(warn)} with a privacy warning in the message')
+    print(''.join(f'    {b}\n' for b in bad + warn), end='')
     return not bad
 
 
@@ -414,11 +488,37 @@ def self_test():
                for _, name, lid in ALLOWED)
     sha = '0123456789abcdef' * 2 + '01234567'
     good = f'# source_commit {sha} 2026-11-11\nc/a.h\tsrc/colibri/c/a.h\n\n# note\nc/t/b.c\tsrc/colibri/c/t/b.c\n'
-    assert parse_sync(good) == ((sha, '2026-11-11'), [['c/a.h', 'src/colibri/c/a.h'], ['c/t/b.c', 'src/colibri/c/t/b.c']], [])
+    assert parse_sync(good) == ((sha, '2026-11-11'), [['c/a.h', 'src/colibri/c/a.h'], ['c/t/b.c', 'src/colibri/c/t/b.c']], [],
+                                {})
     assert len(parse_sync('')[2]) == 1 and len(parse_sync('# source_commit notasha yesterday\n')[2]) == 1
     assert len(parse_sync(f'# kaira_commit {sha} 2026-11-11\n')[2]) == 1, 'the old header name is refused'
     bad = f'# source_commit {sha} 2026-11-11\nscripts/a.h\tsrc/colibri/c/a.h\nc/a.h\tsrc/colibri/c/b.h\nc/a.h\n'
     assert len(parse_sync(bad)[2]) == 3 and len(parse_sync(bad)[1]) == 2
+    # the kept column and the left-out comment lines
+    kept = (f'# source_commit {sha} 2026-11-11\nc/a.h\tsrc/colibri/c/a.h\tkept: strict here\n'
+            '# left out: src/colibri/c/t/x.py: needs the engine\n# left out: src/colibri/c/third_party/: canonical here\n')
+    assert parse_sync(kept)[1:] == ([['c/a.h', 'src/colibri/c/a.h', 'strict here']], [],
+                                    {'src/colibri/c/t/x.py': 'needs the engine', 'src/colibri/c/third_party/': 'canonical here'})
+    for row in ('c/a.h\tsrc/colibri/c/a.h\tkept:', 'c/a.h\tsrc/colibri/c/a.h\tskip: x', 'c/a.h\tsrc/colibri/c/a.h\tkept: x\ty'):
+        assert len(parse_sync(f'# source_commit {sha} 2026-11-11\n{row}\n')[2]) == 1, row
+    lo = parse_sync(kept)[3]
+    assert left_out_reason('src/colibri/c/t/x.py', lo) == 'needs the engine' and left_out_reason('src/colibri/c/t/y.py', lo) is None
+    assert left_out_reason('src/colibri/c/third_party/wnr4/tools/a.c', lo) == 'canonical here'
+    # third_party/wnr4 copies equal the canonical wnr4/ file once the licence header is removed
+    disk = {'wnr4/a.h': b'/* SPDX-License-Identifier: Apache-2.0\n * Copyright 2026 ' + HOLDER + b' */\nx\n',
+            'c/third_party/wnr4/a.h': b'x\n', 'c/third_party/wnr4/b.h': b'y\n', 'wnr4/b.h': b'z\n', 'c/third_party/wnr4/c.h': b'z\n'}
+    errs = third_party_errors(sorted(disk), disk.__getitem__)
+    assert len(errs) == 2 and 'b.h differs' in errs[0] and 'wnr4/c.h is not tracked' in errs[1], errs
+    # WEX_PRIVATE_NAMES: more names for the user and machine patterns
+    assert private_names(' box-1, ,other ') == ['box-1', 'other'] and private_names('') == []
+    p = names_pattern('\0', 'box-1', 'other')
+    assert p.search('built on BOX-1 today') and p.search('other') and not p.search('box-12') and not p.search('another')
+    # commit messages: the privacy patterns, noreply trailers left out
+    msg = 'fix: x\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nSigned-off-by: a <1+a@users.noreply.github.com>\n'
+    assert message_privacy(msg) == []
+    assert message_privacy('fix: asked Claude\n') == ['assistant / session words']
+    assert message_privacy('Co-Authored-By: Claude <a.b@example.org>\n') == ['assistant / session words'], 'not noreply'
+    assert message_privacy('see C:\\Users\\someone\\x\n') == ['profile path']
     head = b'#!/bin/sh\r\n# SPDX-License-Identifier: Apache-2.0\r\n# Copyright 2026 ' + HOLDER + b'\r\nx\r\n'
     assert without_licence(head) == b'#!/bin/sh\r\nx\r\n', 'licence header removed, line ends kept'
     assert without_licence(b'x\n# SPDX-License-Identifier: X\ny\nz\n') == b'x\n# SPDX-License-Identifier: X\ny\nz\n'

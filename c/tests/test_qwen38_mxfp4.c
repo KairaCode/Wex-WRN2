@@ -37,6 +37,7 @@
 #include "../qwen38.c"
 #include "../compat.h"   /* setenv/unsetenv: MinGW has neither */
 #include "wex4_fixture.h"
+#include "wnr4_fixture.h"
 
 static int fails;
 static void ck(int ok,const char *what){ if(ok){printf("  ok   %s\n",what);return;} printf("  FAIL %s\n",what); fails++; }
@@ -594,6 +595,56 @@ static void stripe_checks(void){
     compat_aligned_free(buf);remove(name[0]);remove(name[1]);
 }
 
+/* WNR4-MX expert records in a WEX4 container, with no model (tests/wnr4_fixture.h): q38_wex_manifest takes the
+ * strict header form (required_features bit 0x4; bit 0x1 and VALUE_EXACT under canonical zero) and the pre-bit
+ * one (WEX4-SPEC 7.3.1, required 0), q38_wex_wnr4_model registers the WNM4 blob, and every record that
+ * wex_nr3_owner_ok passes decodes to its slab through coli_wex_decode_record. Canonical zero comes from the hashed
+ * index alone here, so the records of a pre-bit file in that form are refused one by one until it is re-stamped. */
+static void wnr4_checks(void){
+    enum{N=4,ROWS=32,SC=8,SLAB=51*ROWS*SC};
+    static unsigned char slabs[N*SLAB],want[N*SLAB];
+    static const struct{int cz;uint64_t required;int served;const char *what;}forms[4]={
+        {0,WEX4_REQ_WNR4_EXPERT,N,"strict (required 0x4): manifest, WNM4 model, every record decodes to its slab"},
+        {1,WEX4_REQ_WNR4_EXPERT|WEX4_REQ_VALUE_EXACT,N,"strict canonical-zero (required 0x5): the form from the index, -0 decoded as +0"},
+        {0,0,N,"pre-bit (required 0): read in legacy mode, the same bytes"},
+        {1,0,0,"pre-bit canonical-zero: opens, its records refused until it is re-stamped"}};
+    const char *path="test_qwen38_mxfp4.wnr4.tmp.wex";
+    const size_t aligned=(size_t)wex4_align(SLAB);
+    Cfg c={0};c.layers=1;c.experts=N;
+    wnr4_fixture_slabs(slabs,N,ROWS,SC,20261128u);
+    printf("WNR4-MX records in a WEX4 container (q38_wex_manifest, coli_wex_decode_record)\n");
+    for(int k=0;k<4;k++){
+        Wnr4Fixture f;unsigned char *page=NULL,*table=NULL;void *slab=NULL;
+        size_t table_bytes=0;int64_t file_bytes=0;int wex4=0,served=0;
+        wnr4_fixture_build(&f,N,ROWS,SC,slabs,forms[k].cz,forms[k].required,want);
+        put_file(path,f.data,f.bytes);
+        int fd=q38_wex_open(path);
+        int ok=fd>=0&&!q38_wex_manifest(fd,&c,&page,&table,&table_bytes,&file_bytes,&wex4,NULL)&&wex4&&
+               table_bytes==N*sizeof(WexEntry)&&!posix_memalign(&slab,WEX_ALIGN,aligned);
+        if(ok){
+            const WexHeader *h=(const WexHeader*)page;
+            ok=(h->flags&WEX_HEADER_WNR4)&&!(h->flags&WEX_HEADER_CANONICAL_ZERO)==!(forms[k].cz&&forms[k].required);
+            if(ok)q38_wex_wnr4_model(fd,page,path);
+            for(int e=0;ok&&e<N;e++){
+                const WexEntry *x=(const WexEntry*)table+e;
+                size_t at=wex_record_read_offset(x);
+                ok=wex_entry_is_wnr4(x)&&at&&at+x->total_bytes==aligned&&
+                   !q38_wex_read(fd,(unsigned char*)slab+at,x->total_bytes,(int64_t)x->file_offset);
+                if(ok&&wex_nr3_owner_ok(x,(unsigned char*)slab+at,0,(uint32_t)e,h->flags)&&
+                   !coli_wex_decode_record(x,(unsigned char*)slab,aligned)){
+                    ok=!memcmp(slab,want+(size_t)e*SLAB,SLAB);served++;
+                }
+            }
+        }
+        ck(ok&&served==forms[k].served,forms[k].what);
+        if(fd>=0)close(fd);
+        if(page)compat_aligned_free(page);
+        if(table)compat_aligned_free(table);
+        if(slab)compat_aligned_free(slab);
+        free(f.data);remove(path);
+    }
+}
+
 /* argv[0] --real <quark dir> <container> <layer>: the release checkpoint's experts of one layer,
  * read by the engine's two readers without loading the model: every WEX1 record == the Quark
  * shards' bytes (tools/repack_q38_mxfp4_wex.py --layers <layer> writes such a container). */
@@ -671,6 +722,7 @@ int main(int argc,char **argv){
        wo[0]==3*51200&&wo[1]==wo[0]+640*1280&&wo[2]==wo[1]+2560*320,
        "release record: scales w1 gate, w2 down, w3 up, then nibbles; 2,611,200 bytes, 2,613,248 aligned");
     stripe_checks();
+    wnr4_checks();
     if(argc>1){fixture_checks(argv[1]);refusals(argv[0],argv[1]);wex4_checks(argv[0],argv[1]);}
     else printf("(no snapshot on argv: the record checks run from make qwen38-tiny-mxfp4-check)\n");
     if(fails){printf("test_qwen38_mxfp4: %d failure(s)\n",fails);return 1;}

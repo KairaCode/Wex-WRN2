@@ -5,7 +5,10 @@
 # with Apple clang on macOS (linux-sanitizers, linux-arm-sanitizers, macos-clang); the C test executables under
 # TSan and MSan with clang, and the libraries of the Python tests under both (linux-tsan, linux-msan); the Go reader and writer on the conformance vectors and against the
 # reference readers (go-reader); and the Rust reader on the conformance vectors and against the C and the Python
-# reader (rust-reader).
+# reader (rust-reader); the libwex SDK through its own script on four runners and through CMake on two (MSVC on
+# windows-2022, gcc on ubuntu-24.04), with the fuzz_libwex_open replay on Windows when no core job runs (libwex);
+# and the maintained CUDA sources listed in scripts/build_cuda_check.sh compiled, not run, in an nvidia/cuda
+# container (cuda-build).
 # No GPU, no model weights, no secrets. A run started by hand can also have the linux-vulkan job (the WNR3 Vulkan
 # prototype on a CPU Vulkan device) and the colibri-headers job (the engine fuzzing harnesses built against
 # colibri's own headers).
@@ -103,7 +106,8 @@ jobs:
                 core=true; go=true; rust=true
                 ;;
               impl/go-wex4/*)
-                go=true
+                # rust-reader builds the Go reader for its codec-8 3-way differential (C, Go, Rust)
+                go=true; rust=true
                 ;;
               impl/rust-wex4/*)
                 rust=true
@@ -637,6 +641,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.26.11'                  # the runner's Go that ran run.sh on all the current Go code (CI runs of 2026-11-27 and 2026-12-03)
+          cache: false                           # no go.sum: the reader has no dependency
       - name: Go reader and writer, against the conformance vectors and the reference readers
         env:
           WEX4_NEED_REFERENCE: "1"
@@ -655,6 +663,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.26.11'                  # the runner's Go that ran run.sh on all the current Go code (CI runs of 2026-11-27 and 2026-12-03)
+          cache: false                           # no go.sum: the reader has no dependency
       - name: Rust reader on the conformance vectors
         run: bash impl/rust-wex4/run.sh
       - name: The C and the Python reader (wex4/out)
@@ -673,7 +685,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       USER: ""
       USERNAME: ""
@@ -701,6 +713,49 @@ jobs:
             export CC
           fi
           bash libwex/scripts/test_libwex.sh
+      # a pull request that changes only libwex/ runs no core job: replay the fuzz harnesses (fuzz_libwex_open with
+      # libwex/src/wex_io_win.c among them) with the MSYS2 gcc here, as the windows job does when core runs
+      - if: matrix.os == 'windows-2022' && needs.changes.outputs.core != 'true'
+        name: Fuzz harnesses replayed (MSYS2 UCRT64 gcc)
+        shell: msys2 {0}
+        run: bash wex4/fuzz/run.sh --replay
+      # the CMake build of libwex/CMakeLists.txt (the library and its two C tests): with MSVC (Visual Studio
+      # generator, the compiler of the runner image) on Windows and with the runner's gcc on Linux
+      - if: matrix.os == 'windows-2022' || matrix.os == 'ubuntu-24.04'
+        name: libwex CMake build and ctest
+        shell: bash
+        run: |
+          cmake -S libwex -B "$RUNNER_TEMP/libwex-cmake" -DWEX_BUILD_TESTS=ON
+          cmake --build "$RUNNER_TEMP/libwex-cmake" --config Release --parallel
+          ctest --test-dir "$RUNNER_TEMP/libwex-cmake" -C Release --output-on-failure
+
+  # Compile-only: the maintained CUDA sources listed in scripts/build_cuda_check.sh (the WNR4 helper and its three GPU
+  # tests, the WNR3 helper, the libwex CUDA backend and its GPU test) with nvcc --threads 0 for sm_61, sm_86 and
+  # sm_120; the .cu files of archive/, research/, bench/ and integration/ are not built. Nothing runs (no GPU on the
+  # runner). The two Windows-only sources of that list (test_wex_nr3_gpu.cu, bench_wex_cuda.cu, which include
+  # windows.h) are not built here. The image is pinned by digest (12.9.1-devel-ubuntu24.04, amd64 and
+  # arm64 index); make and g++ are installed in case the image lacks them
+  cuda-build:
+    needs: changes
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.libwex == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu24.04@sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: make and g++
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends make g++
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compile the CUDA sources of scripts/build_cuda_check.sh (nothing runs)
+        run: bash scripts/build_cuda_check.sh
 
   # A measurement, not a check: the full bench/wex_io.py, only when a manual run asks for it
   # (gh workflow run ci.yml --ref <branch> -f linux_io_bench=true). The runner is a shared cloud VM with a

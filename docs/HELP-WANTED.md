@@ -96,10 +96,10 @@ measured; it is not known to fail.
 ## 3. Tests and fuzzing
 
 - **Fuzzing:**
-  - **Today:** six libFuzzer harnesses are in [`wex4/fuzz/`](../wex4/fuzz/README.md): the C WEX4
+  - **Today:** seven libFuzzer harnesses are in [`wex4/fuzz/`](../wex4/fuzz/README.md): the C WEX4
     reader (`c/wex4.h`), `c/tools/wex4_verify.c`, the WNR3 decoders, the two engine-side readers
     (`c/expert_store_wex.c`, `c/qwen38_wex.h`), which are built against stand-ins for the engine
-    headers, and since 2026-11-15 the CUDA WNR3 decoder (`c/wex_cuda.cuh` and its bridge) built as
+    headers, since 2026-12-04 the `libwex` SDK (`fuzz_libwex_open`: open a file, fetch every record), and since 2026-11-15 the CUDA WNR3 decoder (`c/wex_cuda.cuh` and its bridge) built as
     C++ for the CPU through an emulation of the CUDA constructs it uses, against the CPU reference.
     That one checks the decoding logic and the order of the bridge's calls, not a GPU; a negative
     control (`wex4/fuzz/cuda_negative.py`, 23 broken copies of the CUDA source) shows that it fails
@@ -186,7 +186,7 @@ measured; it is not known to fail.
     `linux-tsan` and `linux-msan` run the C test executables under ThreadSanitizer (clang, OpenMP
     on) and MemorySanitizer (clang, OpenMP off) through `bash scripts/sanitize_c.sh tsan|msan`,
     whose header lists what runs: `test_wex_format` (msan only), `test_wex4_verify`, `wex4_verify`
-    (8 threads under tsan, one under msan), and the six fuzzing harnesses on their seeds, two of
+    (8 threads under tsan, one under msan), and the seven fuzzing harnesses on their seeds (`fuzz_libwex_open` does nothing under msan), two of
     them also on a file of synthetic WNR3 records. Since 2026-11-15 the same script also runs the libraries that the tests
     load into Python (`wex4_tools.dll` with the fast and with the reference WNR3 decoder, and
     `wex_nr3_tools.dll`, the WNR3 encoder) under both sanitizers: driven from C by
@@ -652,6 +652,19 @@ measured; it is not known to fail.
       pre-study estimates about 1.1 GB more saved on Qwen3.8-Flash-Next UD-IQ1_M (report, section 8.2);
     - a G = 16 point, latency of one record and ratio: the sweep of the report's section 5 starts at
       G = 32.
+- **Open items of the external "WEX 4.1" proposal of 2026-11-30** (help wanted; it is not a format
+  version, and nothing in the format changed because of it): [WEX41-STATUS.md](WEX41-STATUS.md) gives a
+  verdict and the evidence for each of its points, and a registry of the ids already taken. Each item
+  below waits for the measurement named on that page; most of them need the maintainer's engine.
+  - [O1](WEX41-STATUS.md#o1): a fused w13 + w2 EXPERT geometry behind a new required feature bit (3 or
+    higher);
+  - [O2](WEX41-STATUS.md#o2): a decoder last step that writes the scales in the DeepGEMM layout (not
+    measured);
+  - [O3](WEX41-STATUS.md#o3): Merkle or parallel hashing of a record (WEX4-SPEC section 16, question 3);
+  - [O4](WEX41-STATUS.md#o4): an engine loader for the non-expert tensors (WEX4-SPEC section 16,
+    question 1);
+  - [O5](WEX41-STATUS.md#o5): sub-records per phase or per tensor-parallel rank, only with an engine
+    trace that shows a gain from overlapping the w13 compute with the read of w2.
 - **Ideas for a next codec:** see [WEX4-SPEC section 12](WEX4-SPEC.md#12-compression-what-was-measured-what-is-adopted)
   and [section 16](WEX4-SPEC.md#16-open-questions) and the research reports in
   [docs/reports](reports/). Any proposal has to stay lossless (bit-identical weights).

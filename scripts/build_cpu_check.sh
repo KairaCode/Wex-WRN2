@@ -8,7 +8,10 @@
 #      coli_wex_decode_record of c/wex_decode.c with COLI_WEX_FAST_DECODE unset, 1 and 0, against the reference
 #      decoder on synthetic records). On x86-64 in three builds: -march=haswell (the AVX2 kernel compiled for the
 #      target), the x86-64 baseline (the AVX2 kernel behind a target attribute, chosen at run time by CPUID) and
-#      -DWEX_FAST_SCALAR (kernel 0 only); elsewhere in two: the default (NEON on ARM64) and the scalar one
+#      -DWEX_FAST_SCALAR (kernel 0 only); elsewhere in two: the default (NEON on ARM64) and the scalar one;
+#      then c/tests/test_wex_wnr4.c (the engines' WNR4-MX read path of c/wex_decode.c on c/tests/wnr4_fixture.h
+#      containers, strict and pre-bit header forms, CPU only) and c/tests/test_v4_wex_crc_policy.c (the slot
+#      choice of c/v4_wex_crc_policy.h)
 #   2. c/tools/wex_nr3_tools.c -> wex_nr3_tools.dll and c/tests/fake_wex_cuda.c -> fake_wex_cuda.dll (compile only)
 #   3. c/tools/build_nr3.py smoke: a WEX1 of fixtures/v41-tiny (c/tools/repack_v4_wex.py), then WNR3-CZ bins and a
 #      WNR3-CZ container from it, every record CPU-verified by the builder
@@ -131,6 +134,12 @@ else
   done
   [ "$fast_rc" = 0 ] || exit "$fast_rc"
 fi
+# test_wex_wnr4.c includes "../compat.h" too: the same stand-in
+"$CC" $W $OMP -I stand-in/tests "$C/tests/test_wex_wnr4.c" -o test_wex_wnr4.exe -pthread
+./test_wex_wnr4.exe > test_wex_wnr4.log 2>&1 || { cat test_wex_wnr4.log; exit 1; }
+tail -1 test_wex_wnr4.log
+"$CC" $W "$C/tests/test_v4_wex_crc_policy.c" -o test_v4_wex_crc_policy.exe
+./test_v4_wex_crc_policy.exe | tail -1
 "$CC" $W $SO "$C/tools/wex_nr3_tools.c" -o wex_nr3_tools.dll
 "$CC" $W $SO $STATIC_GCC $FAKE_EXPORT "$C/tests/fake_wex_cuda.c" -o fake_wex_cuda.dll
 "$PY" -I "$C/tools/repack_v4_wex.py" --model-dir "$ROOT/fixtures/v41-tiny" --output tiny.wex > tiny.wex.log

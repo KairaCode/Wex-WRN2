@@ -496,6 +496,142 @@ static inline uint32_t wnr4_decode_tile(const Wnr4Model *model, const Wnr4Geo *g
             WNR4_RENORM(l)
         }
     /* phase 2: cells */
+    if (kind == WNR4_KIND_MX) {
+        const uint32_t pb_mul = model->pb == 1u ? 17u : 85u;
+        const unsigned char *wbytes = tile + 128u;
+        for (j = 0; 32u * j < n; j++) {
+            const uint32_t act = n - 32u * j < 32u ? n - 32u * j : 32u;
+            const uint16_t *wbase[32];
+            uint32_t pm[32], mx[32], wd[32][4];
+            uint32_t tail_mask = 0u;
+            if (32u * (j + 1u) + 31u >= n) {
+                for (l = 2u; l < act; l++)
+                    if (j == (n - l - 1u) / 32u) tail_mask |= 1u << l;
+            }
+            for (l = 0; l < act; l++) {
+                wd[l][0] = wd[l][1] = wd[l][2] = wd[l][3] = 0u;
+                wbase[l] = wt + (size_t)wnr4_cls(so[c0 + 32u * j + l], r->anchor[m], 3) * 81u * pb_mul;
+            }
+            /* k = 0: pm = mx = 8 for every lane, never tail */
+            {
+                const uint32_t init_off = 80u * pb_mul;
+                const int fast_r = (ptr + act <= nwords);
+                for (l = 0; l < act; l++) {
+                    const uint16_t *cdf = wbase[l] + init_off;
+                    uint32_t xl = x[l], slot = xl & (WNR4_TOTAL - 1u), y = wnr4_find16(cdf, slot);
+                    xl = (uint32_t)(cdf[y + 1] - cdf[y]) * (xl >> WNR4_PREC) + slot - cdf[y];
+                    if (cz && y == 8u) err |= WNR4_ERR_CZ;
+                    wd[l][0] = y;
+                    pm[l] = mx[l] = y & 7u;
+                    if (xl < WNR4_L) {
+                        if (!fast_r && ptr >= nwords) return WNR4_ERR_STRUCT;
+                        uint16_t wv; memcpy(&wv, wbytes + 2u * ptr++, 2u);
+                        xl = (xl << 16) | (uint32_t)wv;
+                    }
+                    x[l] = xl;
+                }
+            }
+            /* k = 1..27: mx <= 7 (no ==8 branch), pos_off == 0, never tail */
+            for (k = 1u; k < 28u; k++) {
+                const uint32_t widx = k >> 3, wshift = (k & 7u) << 2;
+                const int fast_r = (ptr + act <= nwords);
+                if (fast_r && !cz) {
+                    for (l = 0; l < act; l++) {
+                        const uint16_t *cdf = wbase[l] + (size_t)(pm[l] * 9u + mx[l]) * pb_mul;
+                        uint32_t xl = x[l], slot = xl & (WNR4_TOTAL - 1u), y = wnr4_find16(cdf, slot);
+                        xl = (uint32_t)(cdf[y + 1] - cdf[y]) * (xl >> WNR4_PREC) + slot - cdf[y];
+                        wd[l][widx] |= y << wshift;
+                        uint32_t a = y & 7u;
+                        pm[l] = a;
+                        if (a > mx[l]) mx[l] = a;
+                        if (xl < WNR4_L) {
+                            uint16_t wv; memcpy(&wv, wbytes + 2u * ptr++, 2u);
+                            xl = (xl << 16) | (uint32_t)wv;
+                        }
+                        x[l] = xl;
+                    }
+                } else {
+                    for (l = 0; l < act; l++) {
+                        const uint16_t *cdf = wbase[l] + (size_t)(pm[l] * 9u + mx[l]) * pb_mul;
+                        uint32_t xl = x[l], slot = xl & (WNR4_TOTAL - 1u), y = wnr4_find16(cdf, slot);
+                        xl = (uint32_t)(cdf[y + 1] - cdf[y]) * (xl >> WNR4_PREC) + slot - cdf[y];
+                        if (cz && y == 8u) err |= WNR4_ERR_CZ;
+                        wd[l][widx] |= y << wshift;
+                        uint32_t a = y & 7u;
+                        pm[l] = a;
+                        if (a > mx[l]) mx[l] = a;
+                        if (xl < WNR4_L) {
+                            if (!fast_r && ptr >= nwords) return WNR4_ERR_STRUCT;
+                            uint16_t wv; memcpy(&wv, wbytes + 2u * ptr++, 2u);
+                            xl = (xl << 16) | (uint32_t)wv;
+                        }
+                        x[l] = xl;
+                    }
+                }
+            }
+            /* k = 28..31: optional position bucket offset + optional tail_mask */
+            for (k = 28u; k < 32u; k++) {
+                const uint32_t wshift = (k & 7u) << 2;
+                const uint32_t pos_off = model->pb == 1u ? 0u : (k - 27u) * 17u;
+                const int fast_r = (ptr + act <= nwords);
+                if (tail_mask == 0u && fast_r && !cz) {
+                    for (l = 0; l < act; l++) {
+                        const uint16_t *cdf = wbase[l] + pos_off + (size_t)(pm[l] * 9u + mx[l]) * pb_mul;
+                        uint32_t xl = x[l], slot = xl & (WNR4_TOTAL - 1u), y = wnr4_find16(cdf, slot);
+                        xl = (uint32_t)(cdf[y + 1] - cdf[y]) * (xl >> WNR4_PREC) + slot - cdf[y];
+                        wd[l][3] |= y << wshift;
+                        uint32_t a = y & 7u;
+                        pm[l] = a;
+                        if (a > mx[l]) mx[l] = a;
+                        if (xl < WNR4_L) {
+                            uint16_t wv; memcpy(&wv, wbytes + 2u * ptr++, 2u);
+                            xl = (xl << 16) | (uint32_t)wv;
+                        }
+                        x[l] = xl;
+                    }
+                } else {
+                    for (l = 0; l < act; l++) {
+                        if ((tail_mask >> l) & 1u) continue;
+                        const uint16_t *cdf = wbase[l] + pos_off + (size_t)(pm[l] * 9u + mx[l]) * pb_mul;
+                        uint32_t xl = x[l], slot = xl & (WNR4_TOTAL - 1u), y = wnr4_find16(cdf, slot);
+                        xl = (uint32_t)(cdf[y + 1] - cdf[y]) * (xl >> WNR4_PREC) + slot - cdf[y];
+                        if (cz && y == 8u) err |= WNR4_ERR_CZ;
+                        wd[l][3] |= y << wshift;
+                        uint32_t a = y & 7u;
+                        pm[l] = a;
+                        if (a > mx[l]) mx[l] = a;
+                        if (xl < WNR4_L) {
+                            if (!fast_r && ptr >= nwords) return WNR4_ERR_STRUCT;
+                            uint16_t wv; memcpy(&wv, wbytes + 2u * ptr++, 2u);
+                            xl = (xl << 16) | (uint32_t)wv;
+                        }
+                        x[l] = xl;
+                    }
+                }
+            }
+            for (l = 0; l < act; l++) {
+                uint32_t cell = c0 + 32u * j + l;
+                if ((tail_mask >> l) & 1u) {   /* tail nibbles come from the final state */
+                    uint32_t tail = x[l] - WNR4_L, q;
+                    if (x[l] < WNR4_L || tail > 0xffffu) return err | WNR4_ERR_STRUCT;
+                    for (q = 0; q < 4u; q++) {
+                        uint32_t y = (tail >> (4u * q)) & 15u;
+                        if (cz && y == 8u) err |= WNR4_ERR_CZ;
+                        uint32_t a = y & 7u;
+                        if (a > mx[l]) mx[l] = a;
+                    }
+                    wd[l][3] |= tail << 16;
+                    x[l] = WNR4_L;
+                }
+                for (k = 0; k < 4u; k++) hash[l] = wnr4_h32_block(hash[l], wd[l][k]);
+                if (ceil && mx[l] == 5u) {   /* MX: one block per cell, mx = its maximum */
+                    if (!so[cell]) err |= WNR4_ERR_CEIL;
+                    else { so[cell]--; for (k = 0; k < 4u; k++) wd[l][k] = wnr4_ceil_dbl8(wd[l][k]); }
+                }
+                for (k = 0; k < 4u; k++) wnr4_put32(wo + (size_t)cell * 16u + 4u * k, wd[l][k]);
+            }
+        }
+    } else
     for (j = 0; 32u * j < n; j++) {
         uint32_t act = n - 32u * j < 32u ? n - 32u * j : 32u;
         uint32_t pm[32], mx[32], cls[32], wd[32][4];

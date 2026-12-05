@@ -1,55 +1,78 @@
-# source_commit 016746f04fd732f8320ed28e856f8342584c3b06 2026-11-28
-c/expert_store_wex.c	src/colibri/c/expert_store_wex.c
+# source_commit 122ae3773c64d8d18975945164bd65688a1d2121 2026-12-04
+c/expert_store_wex.c	src/colibri/c/expert_store_wex.c	kept: on purpose: a missing container is refused here, the source tree falls back to the planned store; its other changes since the last sync are the concurrent-load and FLS-event design PR #84 brought here
 c/expert_store_wex.h	src/colibri/c/expert_store_wex.h
+c/glm53_wex.h	src/colibri/c/glm53_wex.h
+c/inkling2/inkling_wex.h	src/colibri/c/inkling2/inkling_wex.h
+c/qwen36_gguf_wex4.h	src/colibri/c/qwen36_gguf_wex4.h
 c/qwen38_wex.h	src/colibri/c/qwen38_wex.h
 c/tests/fake_wex_cuda.c	src/colibri/c/tests/fake_wex_cuda.c
 c/tests/make_qwen38_tiny_mxfp4_experts.py	src/colibri/c/tests/make_qwen38_tiny_mxfp4_experts.py
 c/tests/test_build_nr3_picks.py	src/colibri/c/tests/test_build_nr3_picks.py
-c/tests/test_expert_store_wex.c	src/colibri/c/tests/test_expert_store_wex.c
+c/tests/test_expert_store_wex.c	src/colibri/c/tests/test_expert_store_wex.c	kept: on purpose: tests that refusal (test_default_path), which the source tree does not have
 c/tests/test_qwen38_mxfp4.c	src/colibri/c/tests/test_qwen38_mxfp4.c
 c/tests/test_qwen38_mxfp4.py	src/colibri/c/tests/test_qwen38_mxfp4.py
 c/tests/test_repack_v4_wex.py	src/colibri/c/tests/test_repack_v4_wex.py
 c/tests/test_v4_gpu_priority.c	src/colibri/c/tests/test_v4_gpu_priority.c
 c/tests/test_v4_mirror_guard_source.py	src/colibri/c/tests/test_v4_mirror_guard_source.py
+c/tests/test_v4_wex_crc_policy.c	src/colibri/c/tests/test_v4_wex_crc_policy.c
 c/tests/test_v4_wex_nr3.c	src/colibri/c/tests/test_v4_wex_nr3.c
-c/tests/test_wex4_verify.c	src/colibri/c/tests/test_wex4_verify.c
-c/tests/test_wex_fast_decode.c	src/colibri/c/tests/test_wex_fast_decode.c
+c/tests/test_wex4_verify.c	src/colibri/c/tests/test_wex4_verify.c	kept: on purpose: the test of the strict wex4_verify.c; the source tree's copy expects the legacy mode
+c/tests/test_wex_fast_decode.c	src/colibri/c/tests/test_wex_fast_decode.c	kept: owner decision pending: this copy keeps the neutral wording of 4bcbaad where the source tree names the application
 c/tests/test_wex_format.c	src/colibri/c/tests/test_wex_format.c
 c/tests/test_wex_nr3_gpu.cu	src/colibri/c/tests/test_wex_nr3_gpu.cu
 c/tests/test_wex_planned.c	src/colibri/c/tests/test_wex_planned.c
+c/tests/test_wex_wnr4.c	src/colibri/c/tests/test_wex_wnr4.c
 c/tests/wex4_fixture.h	src/colibri/c/tests/wex4_fixture.h
 c/tests/wnr3_fixture.h	src/colibri/c/tests/wnr3_fixture.h
+c/tests/wnr4_fixture.h	src/colibri/c/tests/wnr4_fixture.h
+c/third_party/wnr4/wnr4.h	src/colibri/c/third_party/wnr4/wnr4.h
+c/third_party/wnr4/wnr4_cuda.cuh	src/colibri/c/third_party/wnr4/wnr4_cuda.cuh
+c/third_party/wnr4/wnr4_gg.h	src/colibri/c/third_party/wnr4/wnr4_gg.h
+c/third_party/wnr4/wnr4_gg_cuda.cuh	src/colibri/c/third_party/wnr4/wnr4_gg_cuda.cuh
+c/third_party/wnr4/wnr4_i4.h	src/colibri/c/third_party/wnr4/wnr4_i4.h
+c/third_party/wnr4/wnr4_i4_cuda.cuh	src/colibri/c/third_party/wnr4/wnr4_i4_cuda.cuh
 c/tools/bench_wex_cuda.cu	src/colibri/c/tools/bench_wex_cuda.cu
 c/tools/bench_wex_decode.c	src/colibri/c/tools/bench_wex_decode.c
 c/tools/build_nr3.py	src/colibri/c/tools/build_nr3.py
 c/tools/make_qwen38_tiny_mxfp4.py	src/colibri/c/tools/make_qwen38_tiny_mxfp4.py
 c/tools/repack_q38_mxfp4_wex.py	src/colibri/c/tools/repack_q38_mxfp4_wex.py
 c/tools/repack_v4_wex.py	src/colibri/c/tools/repack_v4_wex.py
-c/tools/wex4_verify.c	src/colibri/c/tools/wex4_verify.c
+c/tools/wex4_verify.c	src/colibri/c/tools/wex4_verify.c	kept: on purpose: strict here (a pre-bit WNR4 file does not open, exit 2), the source tree opens it in legacy mode
 c/tools/wex_cuda_bridge.cu	src/colibri/c/tools/wex_cuda_bridge.cu
 c/tools/wex_neural_rans.py	src/colibri/c/tools/wex_neural_rans.py
 c/tools/wex_nr3_tools.c	src/colibri/c/tools/wex_nr3_tools.c
-c/tools/wex_palette.py	src/colibri/c/tools/wex_palette.py
-c/tools/wexio_probe.py	src/colibri/c/tools/wexio_probe.py
+c/tools/wex_palette.py	src/colibri/c/tools/wex_palette.py	kept: owner decision pending: this copy keeps the neutral wording of 4bcbaad where the source tree names the application
+c/tools/wexio_probe.py	src/colibri/c/tools/wexio_probe.py	kept: owner decision pending: this copy keeps the neutral wording of 4bcbaad where the source tree names the application
+c/v4_wex_crc_policy.h	src/colibri/c/v4_wex_crc_policy.h
 c/wex4.h	src/colibri/c/wex4.h
+c/wex4_tensors.h	src/colibri/c/wex4_tensors.h
 c/wex_cuda.cuh	src/colibri/c/wex_cuda.cuh
 c/wex_decode.c	src/colibri/c/wex_decode.c
 c/wex_decode.h	src/colibri/c/wex_decode.h
 c/wex_fast_decode.h	src/colibri/c/wex_fast_decode.h
 c/wex_format.h	src/colibri/c/wex_format.h
-c/wex_neural_rans.h	src/colibri/c/wex_neural_rans.h
+c/wex_neural_rans.h	src/colibri/c/wex_neural_rans.h	kept: owner decision pending: this copy keeps the neutral wording of 4bcbaad where the source tree names the application
 c/wex_palette.h	src/colibri/c/wex_palette.h
-c/v4_wex_crc_policy.h	src/colibri/c/v4_wex_crc_policy.h
-# 2026-11-28: compared with the commit of line 1 (STATUS.md, "Other copies of c/"); 29 files identical once the
-# licence header is removed, 12 differ and were not forced:
-# - the source tree's WNR4 engine support (codec 8 decode, helper features 64/128/512/1024), built on a copy of
-#   wnr4/ that c/ does not carry: c/wex_decode.c, c/wex_decode.h, c/qwen38_wex.h, c/tools/wex_cuda_bridge.cu,
-#   c/tests/test_wex_nr3_gpu.cu; both trees changed these since, each with changes the other lacks (here, among
-#   others, the review fixes of 2026-11-21 and helper feature 256, which the source tree wrote on its own)
-# - its WNR4 tests, otherwise behind here: c/tests/test_qwen38_mxfp4.c and c/tests/test_v4_wex_nr3.c include
-#   tests/wnr4_fixture.h, which needs that copy of wnr4/
-# - on purpose: c/tools/wex4_verify.c is strict here and opens pre-bit files there, with c/tests/test_wex4_verify.c
-#   to match; c/expert_store_wex.c refuses a missing container here and falls back to the planned store there, and
-#   the test of that is c/tests/test_expert_store_wex.c
-# - c/tests/fake_wex_cuda.c: feature 256 written in both trees; this one also checks its arguments and exports on
-#   Linux, and reports a record without its model as 1 where the source tree reports -1
+# 2026-12-04: compared with the commit of line 1 (python -I check_repo.py --source <TREE> --ref origin/master); report:
+# docs/reports/c-mirror-sync-20261204.md. 54 rows: 46 files identical once the licence header is removed, 8 kept
+# (third column), each with its reason; nothing else differs.
+# - taken from the source tree: its WNR4 read path (codec 8: kinds MX, I4, GG; helper features 64, 128, 512, 1024,
+#   feature value 2047 in c/tools/wex_cuda_bridge.cu), its WNR4 tests, and seven files new here: c/glm53_wex.h,
+#   c/inkling2/inkling_wex.h, c/qwen36_gguf_wex4.h (the WEX4 expert stores of three engines), c/wex4_tensors.h
+#   (one tensor by name out of a WEX4 container), c/tests/test_wex_wnr4.c with c/tests/wnr4_fixture.h (WNR4-MX
+#   read path on the CPU, no model, no GPU) and c/tests/test_v4_wex_crc_policy.c. The repo-only hunks this
+#   replaced are listed in the report.
+# - c/third_party/wnr4/ holds the six WNR4 headers the files of c/ include (as in the source tree). wnr4/ stays the
+#   canonical copy: check_repo.py fails when a file here is not that file's bytes once the licence header is removed.
+# - kept rows: the reasons are in their third column. On purpose: c/expert_store_wex.c and c/tools/wex4_verify.c with
+#   their tests (strict here); owner decision pending (D1 in the report): four files with the neutral wording of
+#   4bcbaad. Other rows, old and new, name the application; the report lists them.
+# Files of the source tree that look like format code and have no row, with the reason (check_repo.py prints it):
+# left out: src/colibri/c/tools/kaira_wex_convert.py: owner decision pending: the application's own converter (its progress events are the application's job protocol)
+# left out: src/colibri/c/tools/wnr4_mx_pack.py: duplicates wex4/wnr4mx.py and loads codec DLLs built in the source tree
+# left out: src/colibri/c/tests/test_qwen36_gguf_wex4.py: engine-only test: runs the qwen36 engine binary
+# left out: src/colibri/c/tests/test_qwen38_fp8_wex.py: engine-only test: runs the qwen38 engine binary
+# left out: src/colibri/c/tests/test_qwen38_int4_wex4.py: engine-only test: runs the qwen38 engine binary
+# left out: src/colibri/c/tests/test_wnr4_mx_pack.py: engine-only test of tools/wnr4_mx_pack.py and the source tree's converter
+# left out: src/colibri/c/inkling2/tests/test_ink2_wex.py: engine-only test: runs the inkling engine binary
+# left out: src/colibri/c/third_party/wnr4/: the other vendored files are canonical in wnr4/, wex4/ and research/ here

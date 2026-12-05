@@ -3,10 +3,11 @@
 # Copyright 2026 Ludovico Zanichelli
 # Build the fuzzing harnesses of wex4/fuzz/ and run them. CPU only, no real model needed.
 #
-#   bash wex4/fuzz/run.sh [SECONDS]     libFuzzer: clang with -fsanitize=fuzzer,address,undefined; seven runs of
-#                                       SECONDS each (default 60) from the seed corpus: every harness once, and
-#                                       fuzz_store_wex a second time, on the containers of the older codecs with
-#                                       a corpus of its own (the run fuzz_store_wex-legacy). CC names the clang
+#   bash wex4/fuzz/run.sh [SECONDS]     libFuzzer: clang with -fsanitize=fuzzer,address,undefined; eight runs of
+#                                       SECONDS each (default 60) from the seed corpus, in waves of up to four in
+#                                       parallel: every harness once, and fuzz_store_wex a second time, on the
+#                                       containers of the older codecs with a corpus of its own (the run
+#                                       fuzz_store_wex-legacy). CC names the clang
 #                                       (macOS: the clang of a Homebrew LLVM; Apple clang has no libFuzzer).
 #                                       It prints the compiler and the kernels of the fast WNR3 decoder it built
 #   bash wex4/fuzz/run.sh --replay      no fuzzing engine: gcc, each harness runs every seed once, and a harness
@@ -26,6 +27,10 @@
 # that goes with CC (gcc -> g++, gcc-15 -> g++-15, clang -> clang++), from the host copy of c/wex_cuda.cuh and
 # c/tools/wex_cuda_bridge.cu that cuda_host.py writes to out/wex_cuda_host/.
 #
+# fuzz_libwex_open is linked with the sources of libwex/src/ (each I/O file builds only on its own platform) and
+# seeded with the valid codec-8 (WNR4) files of wex4/vectors/valid. WEX_NO_PARALLEL=1 builds and runs one harness
+# at a time; WEX_JOBS=N caps the parallel jobs (default: the CPU count).
+#
 # WEX_FUZZ_COLIBRI=<dir> (a colibri checkout) or WEX_FUZZ_COLIBRI=fetch (colibri at COLIBRI_COMMIT below, only its
 # c/*.h and c/expert_store_registry.c, fetched with git into out/colibri): --replay then also builds the two engine
 # harnesses against that tree's c/ folder instead of the stand-ins of engine/ and replays their seeds, and builds
@@ -43,10 +48,11 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 O=$ROOT/wex4/fuzz/out
 PY=${PYTHON:-python}
-HARNESSES="fuzz_wex4_file fuzz_wnr3_record fuzz_wex4_verify fuzz_store_wex fuzz_q38_wex fuzz_wnr3_cuda"
+HARNESSES="fuzz_wex4_file fuzz_wnr3_record fuzz_wex4_verify fuzz_store_wex fuzz_q38_wex fuzz_wnr3_cuda fuzz_libwex_open"
 # the runs: a harness, or HARNESS-NAME for a second run of a harness on other seeds, with a corpus of its own.
 # The older codecs of fuzz_store_wex get their own run so that they do not take the time of its WNR3 seeds
-RUNS="fuzz_wex4_file fuzz_wnr3_record fuzz_wex4_verify fuzz_store_wex fuzz_store_wex-legacy fuzz_q38_wex fuzz_wnr3_cuda"
+RUNS="fuzz_wex4_file fuzz_wnr3_record fuzz_wex4_verify fuzz_store_wex fuzz_store_wex-legacy fuzz_q38_wex"
+RUNS="$RUNS fuzz_wnr3_cuda fuzz_libwex_open"
 # no -fopenmp: one thread per harness, so the OpenMP pragmas of wex4_verify.c and of the fast decoder are skipped,
 # unless WEX_CFLAGS brings it in the --replay mode (scripts/sanitize_c.sh tsan does)
 W="-Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unknown-pragmas"
@@ -78,6 +84,10 @@ $SEED_CC -O2 $W $INC "$ROOT/wex4/fuzz/legacy_seeds.c" -o "$O/legacy_seeds$EXE"
 # ceil form that are not synthetic seeds of the mutator
 mkdir -p "$O/seeds/testdata"
 cp "$ROOT"/impl/go-wex4/testdata/*.wex4 "$O/seeds/testdata/"
+# fuzz_libwex_open: the valid codec-8 files of the conformance vectors (every valid/wnr4-* file is codec 8). The
+# WNR4 kinds are reached through these seeds and libFuzzer's own mutations: there is no structure-aware WNR4 mutator
+mkdir -p "$O/seeds/libwex"
+cp "$ROOT"/wex4/vectors/valid/wnr4-*.wex4 "$O/seeds/libwex/"
 "$PY" -I "$ROOT/wex4/fuzz/cuda_host.py" "$ROOT/c" "$O/wex_cuda_host"
 cd "$ROOT"   # fuzz_wnr3_record and fuzz_wnr3_cuda find their default base file from here
 seeds_of() {   # sets SEEDS, the seed folders of one run
@@ -87,6 +97,7 @@ seeds_of() {   # sets SEEDS, the seed folders of one run
     fuzz_store_wex-legacy) SEEDS=("$O/seeds/legacy") ;;
     fuzz_q38_wex) SEEDS=("$O/seeds/engine" "$O/seeds/file") ;;
     fuzz_wnr3_cuda) SEEDS=("$O/seeds/wnr3" "$O/seeds/file" "$O/seeds/testdata") ;;
+    fuzz_libwex_open) SEEDS=("$O/seeds/libwex") ;;
     *) SEEDS=("$O/seeds/file") ;;
   esac
 }
@@ -104,6 +115,8 @@ build() {
   shift 2
   if [ -f "$ROOT/wex4/fuzz/$h.cpp" ]; then
     "$CXX_USED" -std=c++17 "$@" -I "$ROOT/wex4/fuzz" -I "$O" "$ROOT/wex4/fuzz/$h.cpp" -o "$out"
+  elif [ "$h" = fuzz_libwex_open ]; then
+    "$CC_USED" "$@" -I "$ROOT/libwex/include" -I "$ROOT/libwex/src" "$ROOT/wex4/fuzz/$h.c" "$ROOT"/libwex/src/*.c -o "$out"
   else
     "$CC_USED" "$@" "$ROOT/wex4/fuzz/$h.c" -o "$out"
   fi
@@ -217,7 +230,7 @@ if [ "${1-}" = --replay ]; then
       "$O/$H-replay$EXE" "${files[@]}"
     done
   else
-    # Compile all 6 harnesses in parallel
+    # Compile all harnesses in parallel
     bpids=()
     bnames=()
     for h in $HARNESSES; do
@@ -233,7 +246,7 @@ if [ "${1-}" = --replay ]; then
     done
     [ "$brc" = 0 ] || exit "$brc"
 
-    # Run the 6 fast replay suites in parallel; shard fuzz_wnr3_cuda across min(JOBS, 4) processes
+    # Run the other replay runs in parallel; shard fuzz_wnr3_cuda across min(JOBS, 4) processes
     CUDA_SHARDS=$JOBS
     if [ "$CUDA_SHARDS" -gt 4 ]; then CUDA_SHARDS=4; fi
     rpids=()
@@ -382,7 +395,13 @@ while [ "$idx" -lt "${#RUN_ARR[@]}" ]; do
   while [ "$slot" -lt "$FUZZ_CONC" ] && [ "$idx" -lt "${#RUN_ARR[@]}" ]; do
     run=${RUN_ARR[$idx]}
     harness_of "$run"
-    if [ "$H" = fuzz_wnr3_record ]; then max_len=16384; else max_len=1048576; fi
+    # fuzz_libwex_open: 8 MiB, so that its largest seed (valid/wnr4-nv-pb1.wex4, 6,590,464 bytes) is not cut;
+    # libFuzzer truncates a seed longer than -max_len, as it does that file for the other file harnesses
+    case $H in
+      fuzz_wnr3_record) max_len=16384 ;;
+      fuzz_libwex_open) max_len=8388608 ;;
+      *) max_len=1048576 ;;
+    esac
     if [ "$H" = fuzz_wnr3_record ]; then dict=(); else dict=("-dict=$ROOT/wex4/fuzz/wex.dict"); fi
     seeds_of "$run"
     mkdir -p "$O/corpus/$run"
