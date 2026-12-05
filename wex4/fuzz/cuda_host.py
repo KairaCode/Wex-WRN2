@@ -20,10 +20,22 @@ pattern whose number of matches is checked:
 
 The bridge is copied unchanged. Every other byte of both files is the same as in C_DIR; the script stops with
 exit status 1 when a pattern does not match the expected number of times, or when a launch, a __shared__
-declaration or an asm statement is left. Standard library only."""
+declaration or an asm statement is left.
+
+The bridge also includes the WNR4 kernels, `../third_party/wnr4/wnr4{,_i4,_gg}_cuda.cuh`, which use warp
+intrinsics (shuffles, ballots, lane masks) and PTX that cuda_host.h does not emulate: its threads of a warp do
+not run in lockstep. The harness feeds WNR3 records only, so the WNR4 code has to compile, not to run. Their
+host copies go to OUT_DIR/third_party/wnr4/: the include and the launches are rewritten as above, and the body
+of every `static __device__` and `static __global__` function becomes a call of wex_shim_fail (a WNR4 record
+that reached a kernel would stop the harness); the host code of those headers is kept. The three C headers
+they include (wnr4.h, wnr4_i4.h, wnr4_gg.h) are copied unchanged. Standard library only."""
 import os
 import re
 import sys
+
+WNR4_CUDA = [('wnr4_cuda.cuh', 30, 15), ('wnr4_i4_cuda.cuh', 23, 15), ('wnr4_gg_cuda.cuh', 3, 4)]  # functions, launches
+WNR4_C = ['wnr4.h', 'wnr4_i4.h', 'wnr4_gg.h']
+DEVICE_FN = re.compile(r'\bstatic __(?:device|global)__\b')
 
 PRMT = 'asm("prmt.b32 %0, %1, 0, 0xbb99;" : "=r"(r) : "r"(x));'
 CP_ASYNC = ('asm volatile("{\\n .reg .pred p;\\n setp.ne.b32 p, %2, 0;\\n @p cp.async.ca.shared.global [%0], [%1], '
@@ -59,6 +71,86 @@ def left_over(text):
     return found
 
 
+def blank(text):
+    """The text with comments and string and character literals turned into spaces (newlines kept), so that a
+    brace or a keyword inside them is not seen; same length as the text."""
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        two = text[i:i + 2]
+        if two in ('//', '/*'):
+            end = text.find('\n' if two == '//' else '*/', i + 2)
+            end = n if end < 0 else (end if two == '//' else end + 2)
+        elif text[i] in '"\'':
+            end = i + 1
+            while end < n and text[end] != text[i]:
+                end += 2 if text[end] == '\\' else 1
+            end += 1
+        else:
+            i += 1
+            continue
+        for k in range(i, min(end, n)):
+            if out[k] != '\n':
+                out[k] = ' '
+        i = end
+    return ''.join(out)
+
+
+def strip_device_bodies(text, name):
+    """Every `static __device__` or `static __global__` function definition gets a body that stops the harness;
+    returns the new text and the number of bodies replaced. A declaration (`;` first) or a variable (`=` first)
+    is left alone."""
+    code, pieces, at, n = blank(text), [], 0, 0
+    for m in DEVICE_FN.finditer(code):
+        if m.start() < at:
+            continue
+        depth, k = 0, m.end()
+        while k < len(code) and not (depth == 0 and code[k] in '{;='):
+            depth += {'(': 1, ')': -1}.get(code[k], 0)
+            k += 1
+        if k == len(code) or code[k] != '{':
+            continue
+        depth, end = 0, k
+        while end < len(code):
+            depth += {'{': 1, '}': -1}.get(code[end], 0)
+            end += 1
+            if not depth:
+                break
+        if depth:
+            fail(f'c/third_party/wnr4/{name}: no closing brace for the function at offset {m.start()}')
+        pieces += [text[at:k], f'{{ wex_shim_fail("{name}: WNR4 device code, not emulated on the host"); }}']
+        at, n = end, n + 1
+    return ''.join(pieces) + text[at:], n
+
+
+def wnr4_host_copies(source, out):
+    """OUT/third_party/wnr4/: the WNR4 headers the bridge includes, as described in the module comment."""
+    src, dst, done = os.path.join(source, 'third_party', 'wnr4'), os.path.join(out, 'third_party', 'wnr4'), []
+    os.makedirs(dst, exist_ok=True)
+    for name in WNR4_C:
+        with open(os.path.join(src, name), 'rb') as f:
+            data = f.read()
+        with open(os.path.join(dst, name), 'wb') as f:
+            f.write(data)
+    for name, functions, launches in WNR4_CUDA:
+        with open(os.path.join(src, name), 'rb') as f:
+            text = f.read().decode('utf-8')
+        text, n_inc = text.replace('#include <cuda_runtime.h>', '#include "cuda_host.h"'), text.count('#include <cuda_runtime.h>')
+        text, n_fn = strip_device_bodies(text, name)
+        text, n_launch = re.subn(RULES[1][2], RULES[1][3], text)
+        expected = (1 if name == 'wnr4_cuda.cuh' else 0, functions, launches)
+        if (n_inc, n_fn, n_launch) != expected:
+            fail(f'c/third_party/wnr4/{name}: {n_inc} includes, {n_fn} device functions and {n_launch} launches, '
+                 f'{expected[0]}, {functions} and {launches} expected; the source changed, so cuda_host.py has to be '
+                 'checked against it')
+        rest = left_over(text)
+        if rest:
+            fail(f'c/third_party/wnr4/{name}: left after the rewrite: ' + ', '.join(rest))
+        with open(os.path.join(dst, name), 'wb') as f:
+            f.write(text.encode('utf-8'))
+        done.append(f'{name} ({n_fn} device bodies, {n_launch} launches)')
+    return done
+
+
 def main():
     if len(sys.argv) != 3:
         fail('usage: python -I wex4/fuzz/cuda_host.py C_DIR OUT_DIR')
@@ -89,7 +181,9 @@ def main():
         f.write(header.encode('utf-8'))
     with open(os.path.join(out, 'tools', 'wex_cuda_bridge.cu'), 'wb') as f:
         f.write(bridge)
-    print('host C++ copy of c/wex_cuda.cuh: rewrote ' + ', '.join(done) + '; c/tools/wex_cuda_bridge.cu copied unchanged')
+    wnr4 = wnr4_host_copies(source, out)
+    print('host C++ copy of c/wex_cuda.cuh: rewrote ' + ', '.join(done) + '; c/tools/wex_cuda_bridge.cu copied unchanged'
+          '; c/third_party/wnr4/: ' + ', '.join(wnr4) + ', ' + ', '.join(WNR4_C) + ' copied unchanged')
 
 
 if __name__ == '__main__':
