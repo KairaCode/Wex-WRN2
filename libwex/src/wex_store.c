@@ -503,11 +503,18 @@ static int wex_store_open_index(const Wex4Header *h, const unsigned char *index,
 
     v->h       = *h;
     v->blobs   = index;
-    v->records = v->blobs   + (size_t)h->blobs   * WEX4_BLOB_BYTES;
-    v->tensors = v->records + (size_t)h->records * WEX4_RECORD_BYTES;
-    v->order   = v->tensors + (size_t)h->tensors * WEX4_TENSOR_BYTES;
-    v->names   = v->order   + (size_t)h->tensors * 4u;
-    v->meta    = v->names   + (size_t)h->names_bytes;
+    if (!index) {
+        /* An empty index (index_bytes 0, so the header allows no blobs, records, tensors or names):
+         * leave every section pointer null instead of adding zero offsets to a null pointer, which
+         * is undefined behaviour (UBSan pointer-overflow, found by fuzz_libwex_open on arm64). */
+        v->records = v->tensors = v->order = v->names = v->meta = NULL;
+    } else {
+        v->records = v->blobs   + (size_t)h->blobs   * WEX4_BLOB_BYTES;
+        v->tensors = v->records + (size_t)h->records * WEX4_RECORD_BYTES;
+        v->order   = v->tensors + (size_t)h->tensors * WEX4_TENSOR_BYTES;
+        v->names   = v->order   + (size_t)h->tensors * 4u;
+        v->meta    = v->names   + (size_t)h->names_bytes;
+    }
 
     /* Tensors */
     for (i = 0; i < h->tensors; i++) {
