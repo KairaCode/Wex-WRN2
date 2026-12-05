@@ -643,7 +643,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          go-version: '1.24.13'                  # a release impl/go-wex4/run.sh names as tested for all its code
+          go-version: '1.26.11'                  # the runner's Go that ran run.sh on all the current Go code (CI runs of 2026-11-27 and 2026-12-03)
           cache: false                           # no go.sum: the reader has no dependency
       - name: Go reader and writer, against the conformance vectors and the reference readers
         env:
@@ -665,7 +665,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          go-version: '1.24.13'                  # a release impl/go-wex4/run.sh names as tested for all its code
+          go-version: '1.26.11'                  # the runner's Go that ran run.sh on all the current Go code (CI runs of 2026-11-27 and 2026-12-03)
           cache: false                           # no go.sum: the reader has no dependency
       - name: Rust reader on the conformance vectors
         run: bash impl/rust-wex4/run.sh

@@ -4,7 +4,7 @@
 # Builds the Go reader and writer, runs their tests and checks every row of wex4/vectors/MANIFEST.tsv,
 # content digests included, then every row of testdata/wnr4-MANIFEST.tsv (codec 8). Needs Go on PATH and nothing else (the code uses the min and max builtins of
 # Go 1.21; the code of 2026-11-15, the writer, the trainer, the content digest and one class in wex4.go, was
-# run with Go 1.24.13 and 1.27.4 only, the reader of 2026-11-14 also with 1.21.13). MSYS2: export
+# run with Go 1.24.13, 1.26.11 (CI) and 1.27.4 only, the reader of 2026-11-14 also with 1.21.13). MSYS2: export
 # GOROOT=/ucrt64/lib/go first.
 # With Python 3 and a C compiler on PATH (PYTHON and CC name them; default python or python3, and gcc) the
 # tests also give the files of the Go writer to the two reference readers: wex4/wex4.py alone and with the C

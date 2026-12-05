@@ -10,7 +10,7 @@ It is not used by any engine.
 
 ## Build and run
 
-Go and nothing else. The code uses the `min` and `max` builtins, which came with Go 1.21; `run.sh` was run with Go 1.24.13 (CI, Linux) and 1.27.4 (Windows), and with no other version. The reader of 2026-11-14 alone was also run once with Go 1.21.13 (Windows, 2026-11-14); the code of 2026-11-15 (the writer, the trainer, the content digest, one class in `wex4.go`) was not. With the MSYS2 package `mingw-w64-ucrt-x86_64-go`, run `export GOROOT=/ucrt64/lib/go` first.
+Go and nothing else. The code uses the `min` and `max` builtins, which came with Go 1.21; `run.sh` was run with Go 1.24.13 (CI, Linux, up to 2026-11-23), 1.26.11 (CI, Linux, the runner's Go in the runs of 2026-11-27 and 2026-12-03, which cover the MX/NV code of 2026-11-27; the version CI pins since 2026-12-04) and 1.27.4 (Windows), and with no other version. The reader of 2026-11-14 alone was also run once with Go 1.21.13 (Windows, 2026-11-14); the code of 2026-11-15 (the writer, the trainer, the content digest, one class in `wex4.go`) was not. With the MSYS2 package `mingw-w64-ucrt-x86_64-go`, run `export GOROOT=/ucrt64/lib/go` first.
 
 ```sh
 bash impl/go-wex4/run.sh                 # gofmt, go vet, go test, every row of wex4/vectors/MANIFEST.tsv and of testdata/wnr4-MANIFEST.tsv
