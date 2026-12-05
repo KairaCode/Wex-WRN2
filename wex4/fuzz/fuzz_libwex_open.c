@@ -22,8 +22,8 @@
  * the WNR4 records are reached only through the seeds (the valid codec-8 files of wex4/vectors) and libFuzzer's
  * own mutations. Under MemorySanitizer (scripts/sanitize_c.sh msan) the harness does nothing: on Linux libwex reads
  * through io_uring when the kernel offers it, and MemorySanitizer does not see the kernel's writes into those
- * buffers. Not observed here: under WSL2, where this was built, libwex fell back to pread and the harness ran clean
- * under MemorySanitizer on its seeds. */
+ * buffers. Not observed: under WSL2 libwex fell back to pread, and a copy of this harness built without the skip
+ * ran clean under MemorySanitizer on its seeds; the committed harness checks nothing under MemorySanitizer. */
 #include "wex_store.h"
 #include "wex4.h"
 #include "fuzz_common.h"

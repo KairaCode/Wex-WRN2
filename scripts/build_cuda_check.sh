@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Ludovico Zanichelli
-# Compile-only check of the CUDA sources of this repository: nothing is run, no GPU is needed, only nvcc and its
+# Compile-only check of the maintained CUDA sources listed below (not the .cu files of archive/, research/, bench/
+# or integration/): nothing is run, no GPU is needed, only nvcc and its
 # host compiler (on Windows MSVC: run it from a Visual Studio developer shell, with MSYS2 or Git Bash on PATH).
 # Each source is compiled with `nvcc --threads 0` and one -gencode for every architecture of WEX_CUDA_ARCHS
 # (default 61 86 120; with nvcc 13 or newer 86 120, because CUDA 13 no longer builds sm_61):
