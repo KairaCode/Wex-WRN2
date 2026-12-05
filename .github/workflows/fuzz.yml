@@ -1,7 +1,9 @@
-# Coverage-guided fuzzing of the C readers and decoders (wex4/fuzz/): the six libFuzzer harnesses (one of them the
-# CUDA WNR3 decoder built for the CPU) are built with AddressSanitizer and UndefinedBehaviorSanitizer and each runs
-# for a short time from the conformance vectors (fuzz_store_wex twice: on the containers of the WNR3 vectors and on
-# those of the older codecs), on x86-64 Linux, on 64-bit ARM Linux and on macOS (Apple silicon), one job each.
+# Coverage-guided fuzzing of the C readers and decoders (wex4/fuzz/): the seven libFuzzer harnesses (one of them the
+# CUDA WNR3 decoder built for the CPU, one the libwex SDK opening a whole file) are built with AddressSanitizer and
+# UndefinedBehaviorSanitizer and each runs for a short time from the conformance vectors (fuzz_store_wex twice: on
+# the containers of the WNR3 vectors and on those of the older codecs), on x86-64 Linux, on 64-bit ARM Linux and on
+# macOS (Apple silicon), one job each. The WNR4 kinds of codec 8 are reached only through the valid codec-8 vectors
+# among the seeds: there is no structure-aware WNR4 mutator.
 # No GPU, no model weights, no secrets.
 name: Fuzz
 
@@ -13,13 +15,14 @@ on:
       - 'c/**'
       - 'wnr4/**'
       - 'wex4/**'
+      - 'libwex/**'
       - 'fixtures/**'
       - 'impl/go-wex4/testdata/**'
       - '.github/workflows/fuzz.yml'
   workflow_dispatch:   # a longer run, by hand
     inputs:
       seconds:
-        description: seconds per run, at least 1 (seven runs, the store harness twice; the job stops after 6 hours, so at most about 3000)
+        description: seconds per run, at least 1 (eight runs, the store harness twice, in waves of up to four at once; the job stops after 6 hours, so at most about 10000 with 4 or more cores, 7000 with 3)
         default: "60"
       mutators:
         description: "1: the codec-aware custom mutators (the default; WNR3, and in fuzz_store_wex also the older codecs). 0: libFuzzer's own mutations only, the control of a measurement"
